@@ -1,0 +1,305 @@
+package no.drageridder.levels.ui
+
+import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import no.drageridder.levels.data.AppConfig
+import no.drageridder.levels.data.SavedLevel
+import no.drageridder.levels.data.Storage
+import no.drageridder.levels.generator.LevelEditor
+import no.drageridder.levels.generator.LevelGenerator
+import no.drageridder.levels.model.CardKind
+import no.drageridder.levels.model.CardType
+import no.drageridder.levels.model.ContentDef
+import no.drageridder.levels.model.ContentKind
+import no.drageridder.levels.model.Defaults
+import no.drageridder.levels.model.Door
+import no.drageridder.levels.model.DoorType
+import no.drageridder.levels.model.GeneratorSettings
+import no.drageridder.levels.model.Level
+import no.drageridder.levels.model.RoomRole
+import java.util.UUID
+import kotlin.random.Random
+
+class AppViewModel(app: Application) : AndroidViewModel(app) {
+    private val storage = Storage(app)
+
+    var config by mutableStateOf(storage.loadConfig())
+        private set
+
+    var level by mutableStateOf<Level?>(null)
+        private set
+
+    /** Id of the saved file the current level came from / was saved to. */
+    var levelId by mutableStateOf<String?>(null)
+        private set
+
+    var unsaved by mutableStateOf(false)
+        private set
+
+    /** Types the current level was made with (from a saved file); merged with the live config for lookups. */
+    private var snapshotTypes: List<CardType> = emptyList()
+    private var snapshotDefs: List<ContentDef> = emptyList()
+
+    var selectedCardId by mutableStateOf<Int?>(null)
+        private set
+    var selectedContentId by mutableStateOf<Int?>(null)
+        private set
+
+    var savedLevels by mutableStateOf(storage.listLevels())
+        private set
+
+    /** One-shot message for the snackbar. */
+    var message by mutableStateOf<String?>(null)
+
+    private val undoStack = ArrayDeque<Level>()
+    var canUndo by mutableStateOf(false)
+        private set
+
+    val cardTypeLookup: Map<String, CardType>
+        get() = (snapshotTypes + config.cardTypes).associateBy { it.id }
+
+    val contentLookup: Map<String, ContentDef>
+        get() = (snapshotDefs + config.contentDefs).associateBy { it.id }
+
+    // ------------------------------------------------------------ config
+
+    private fun updateConfig(c: AppConfig) {
+        config = c
+        storage.saveConfig(c)
+    }
+
+    fun updateSettings(s: GeneratorSettings) = updateConfig(config.copy(settings = s))
+
+    fun updateCardType(t: CardType) =
+        updateConfig(config.copy(cardTypes = config.cardTypes.map { if (it.id == t.id) t else it }))
+
+    fun addCardType() {
+        val t = CardType("card-" + UUID.randomUUID().toString().take(8), "New room 2x2", 2, 2, 1, CardKind.ROOM)
+        updateConfig(config.copy(cardTypes = config.cardTypes + t))
+    }
+
+    fun deleteCardType(id: String) =
+        updateConfig(config.copy(cardTypes = config.cardTypes.filterNot { it.id == id }))
+
+    fun updateContentDef(d: ContentDef) =
+        updateConfig(config.copy(contentDefs = config.contentDefs.map { if (it.id == d.id) d else it }))
+
+    fun addContentDef(kind: ContentKind) {
+        val name = when (kind) {
+            ContentKind.ENEMY -> "New monster"
+            ContentKind.REWARD -> "New reward"
+            ContentKind.TRAP -> "New trap"
+        }
+        val d = ContentDef("def-" + UUID.randomUUID().toString().take(8), name, kind, 1, 1)
+        updateConfig(config.copy(contentDefs = config.contentDefs + d))
+    }
+
+    fun deleteContentDef(id: String) =
+        updateConfig(config.copy(contentDefs = config.contentDefs.filterNot { it.id == id }))
+
+    fun resetCardsToDefaults() = updateConfig(config.copy(cardTypes = Defaults.cardTypes))
+    fun resetContentToDefaults() = updateConfig(config.copy(contentDefs = Defaults.contentDefs))
+
+    // ------------------------------------------------------------ generation
+
+    fun generate() {
+        val name = level?.name?.takeIf { levelId == null } ?: "Level ${savedLevels.size + 1}"
+        val result = LevelGenerator(config.cardTypes, config.settings).generate(name, config.contentDefs)
+        snapshotTypes = emptyList()
+        snapshotDefs = emptyList()
+        levelId = null
+        setLevel(result.level, recordUndo = level != null)
+        clearSelection()
+        message = result.warnings.firstOrNull()?.let {
+            if (result.warnings.size > 1) "$it (+${result.warnings.size - 1} more)" else it
+        }
+    }
+
+    fun rerollContent() {
+        val l = level ?: return
+        val result = LevelEditor.rerollContent(l, config.contentDefs, config.settings, Random.nextLong())
+        setLevel(result.level)
+        clearSelection()
+        message = result.warnings.firstOrNull()
+    }
+
+    private fun setLevel(l: Level, recordUndo: Boolean = true) {
+        val old = level
+        if (recordUndo && old != null) {
+            undoStack.addLast(old)
+            if (undoStack.size > 50) undoStack.removeFirst()
+        }
+        canUndo = undoStack.isNotEmpty()
+        level = l
+        unsaved = true
+    }
+
+    fun undo() {
+        val prev = undoStack.removeLastOrNull() ?: return
+        level = prev
+        canUndo = undoStack.isNotEmpty()
+        unsaved = true
+        clearSelection()
+    }
+
+    // ------------------------------------------------------------ selection + manual edits
+
+    fun clearSelection() {
+        selectedCardId = null
+        selectedContentId = null
+    }
+
+    /** Tap on grid cell (x, y). */
+    fun tapCell(x: Int, y: Int) {
+        val l = level ?: return
+        val content = l.contentAt(x, y)
+        val card = l.cardAt(x, y)
+        val moving = selectedContentId
+        when {
+            // A content is selected and we tap an empty square of a card: move it there.
+            moving != null && content == null && card != null -> {
+                setLevel(LevelEditor.moveContent(l, moving, x, y))
+                selectedContentId = null
+                selectedCardId = card.id
+            }
+            content != null -> {
+                selectedContentId = if (selectedContentId == content.id) null else content.id
+                selectedCardId = content.cardId
+            }
+            card != null -> {
+                selectedContentId = null
+                selectedCardId = card.id
+            }
+            else -> clearSelection()
+        }
+    }
+
+    fun addContentToSelectedCard(defId: String) {
+        val l = level ?: return
+        val cardId = selectedCardId ?: return
+        val next = LevelEditor.addContentToCard(l, defId, cardId)
+        if (next === l) message = "No free square on this card" else setLevel(next)
+    }
+
+    fun deleteContent(id: Int) {
+        val l = level ?: return
+        setLevel(LevelEditor.removeContent(l, id))
+        if (selectedContentId == id) selectedContentId = null
+    }
+
+    fun changeContentType(id: Int, defId: String) {
+        val l = level ?: return
+        setLevel(LevelEditor.changeContentType(l, id, defId))
+    }
+
+    fun setRole(cardId: Int, role: RoomRole) {
+        val l = level ?: return
+        setLevel(LevelEditor.setRole(l, cardId, role))
+    }
+
+    fun setDoor(door: Door, type: DoorType = door.type, trapped: Boolean = door.trapped) {
+        val l = level ?: return
+        setLevel(LevelEditor.setDoor(l, door, type, trapped))
+    }
+
+    fun rename(name: String) {
+        val l = level ?: return
+        setLevel(l.copy(name = name.ifBlank { l.name }))
+    }
+
+    // ------------------------------------------------------------ persistence
+
+    fun save() {
+        val l = level ?: return
+        val id = levelId ?: UUID.randomUUID().toString()
+        val usedTypes = l.cards.map { it.typeId }.toSet()
+        val usedDefs = l.contents.map { it.defId }.toSet()
+        storage.saveLevel(
+            SavedLevel(
+                id, System.currentTimeMillis(), l,
+                cardTypeLookup.values.filter { it.id in usedTypes },
+                contentLookup.values.filter { it.id in usedDefs },
+            )
+        )
+        levelId = id
+        unsaved = false
+        savedLevels = storage.listLevels()
+        message = "Saved \"${l.name}\""
+    }
+
+    fun open(saved: SavedLevel) {
+        snapshotTypes = saved.cardTypes
+        snapshotDefs = saved.contentDefs
+        undoStack.clear()
+        canUndo = false
+        level = saved.level
+        levelId = saved.id
+        unsaved = false
+        clearSelection()
+    }
+
+    fun deleteSaved(id: String) {
+        storage.deleteLevel(id)
+        if (levelId == id) levelId = null
+        savedLevels = storage.listLevels()
+    }
+
+    // ------------------------------------------------------------ setup list
+
+    /** A plain-text list of what to take out of the box, for sharing or reading at the table. */
+    fun setupText(): String {
+        val l = level ?: return ""
+        val types = cardTypeLookup
+        val defs = contentLookup
+        val depth = l.depths()
+        return buildString {
+            appendLine(l.name)
+            appendLine("Seed ${l.seed}")
+            appendLine()
+            appendLine("Cards (${l.cards.size}):")
+            for ((typeId, n) in l.cardUsage().entries.sortedByDescending { it.value }) {
+                val t = types[typeId]
+                val owned = config.cardTypes.firstOrNull { it.id == typeId }?.count
+                appendLine("  ${n}× ${t?.name ?: typeId}" + (owned?.let { " (of $it)" } ?: ""))
+            }
+            appendLine()
+            appendLine("Tokens (${l.contents.size}):")
+            for ((defId, n) in l.contentUsage().entries.sortedBy { defs[it.key]?.kind?.ordinal ?: 9 }) {
+                appendLine("  ${n}× ${defs[defId]?.name ?: defId}")
+            }
+            appendLine()
+            val hidden = l.doors.count { it.type == DoorType.HIDDEN }
+            val locked = l.doors.count { it.type == DoorType.LOCKED }
+            val trapped = l.doors.count { it.trapped }
+            appendLine("Doors (${l.doors.size}): ${l.doors.size - hidden - locked} normal, $hidden hidden, " +
+                "$locked locked, $trapped trapped")
+            appendLine("  Hidden doors stay off the table until someone searches nearby and succeeds.")
+            appendLine()
+            appendLine("Rooms:")
+            for (c in l.cards.sortedBy { depth[it.id] ?: 99 }) {
+                val role = when (c.role) {
+                    RoomRole.ENTRANCE -> " [ENTRANCE]"
+                    RoomRole.EXIT -> " [EXIT]"
+                    RoomRole.NORMAL -> ""
+                }
+                val stuff = l.contents.filter { it.cardId == c.id }.joinToString { defs[it.defId]?.name ?: it.defId }
+                val links = l.doorsOf(c.id).sortedBy { it.other(c.id) }.joinToString { d ->
+                    val tags = listOfNotNull(
+                        when (d.type) {
+                            DoorType.NORMAL -> null
+                            DoorType.HIDDEN -> "hidden"
+                            DoorType.LOCKED -> "locked"
+                        },
+                        if (d.trapped) "trapped" else null,
+                    )
+                    "#${d.other(c.id)}" + if (tags.isEmpty()) "" else " (${tags.joinToString(", ")})"
+                }
+                appendLine("  #${c.id} ${types[c.typeId]?.name ?: c.typeId}$role → $links" +
+                    if (stuff.isNotEmpty()) "  ($stuff)" else "")
+            }
+        }
+    }
+}

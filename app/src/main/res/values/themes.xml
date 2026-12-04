@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.Drageridder" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FBF7F0</item>
+    </style>
+</resources>

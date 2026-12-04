@@ -1,0 +1,504 @@
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+
+package no.drageridder.levels.ui
+
+import android.content.Intent
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import no.drageridder.levels.model.CardKind
+import no.drageridder.levels.model.ContentKind
+import no.drageridder.levels.model.Door
+import no.drageridder.levels.model.DoorType
+import no.drageridder.levels.model.GeneratorSettings
+import no.drageridder.levels.model.Level
+import no.drageridder.levels.model.RoomRole
+
+@Composable
+fun LevelScreen(vm: AppViewModel, snackbar: SnackbarHostState, bottomBar: @Composable () -> Unit) {
+    var showGenerate by remember { mutableStateOf(false) }
+    var showSetup by remember { mutableStateOf(false) }
+    var showRename by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val level = vm.level
+
+    LaunchedEffect(vm.message) {
+        vm.message?.let {
+            snackbar.showSnackbar(it)
+            vm.message = null
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        (level?.name ?: "Drageridder levels") + if (vm.unsaved && level != null) " •" else "",
+                        maxLines = 1,
+                    )
+                },
+                actions = {
+                    if (level != null) {
+                        if (vm.canUndo) TextButton(onClick = vm::undo) { Text("Undo") }
+                        IconButton(onClick = { showRename = true }) { Icon(Icons.Default.Edit, "Rename") }
+                        IconButton(onClick = { showSetup = true }) { Icon(Icons.Default.Info, "Setup list") }
+                        IconButton(onClick = {
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, level.name)
+                                putExtra(Intent.EXTRA_TEXT, vm.setupText())
+                            }
+                            context.startActivity(Intent.createChooser(send, "Share level"))
+                        }) { Icon(Icons.Default.Share, "Share") }
+                        TextButton(onClick = vm::save) { Text("Save") }
+                    }
+                },
+            )
+        },
+        floatingActionButton = {
+            ExtendedFloatingActionButton(
+                onClick = { showGenerate = true },
+                icon = { Icon(Icons.Default.Refresh, null) },
+                text = { Text("Generate") },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = bottomBar,
+    ) { padding ->
+        Column(Modifier.padding(padding).fillMaxSize()) {
+            if (level == null) {
+                EmptyState(Modifier.weight(1f).fillMaxWidth())
+            } else {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    MapCanvas(
+                        level = level,
+                        defs = vm.contentLookup,
+                        selectedCardId = vm.selectedCardId,
+                        selectedContentId = vm.selectedContentId,
+                        onTapCell = vm::tapCell,
+                    )
+                }
+                SelectionPanel(vm, level)
+            }
+        }
+    }
+
+    if (showGenerate) GenerateSheet(vm, onDismiss = { showGenerate = false })
+    if (showSetup && level != null) {
+        AlertDialog(
+            onDismissRequest = { showSetup = false },
+            confirmButton = { TextButton(onClick = { showSetup = false }) { Text("Close") } },
+            title = { Text("Setup list") },
+            text = {
+                Text(
+                    vm.setupText(),
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                )
+            },
+        )
+    }
+    if (showRename && level != null) {
+        var name by remember { mutableStateOf(level.name) }
+        AlertDialog(
+            onDismissRequest = { showRename = false },
+            confirmButton = { TextButton(onClick = { vm.rename(name); showRename = false }) { Text("OK") } },
+            dismissButton = { TextButton(onClick = { showRename = false }) { Text("Cancel") } },
+            title = { Text("Level name") },
+            text = { OutlinedTextField(name, { name = it }, singleLine = true) },
+        )
+    }
+}
+
+@Composable
+private fun EmptyState(modifier: Modifier) {
+    Box(modifier.background(MapColors.background).padding(32.dp), contentAlignment = Alignment.Center) {
+        Text(
+            "Set up your room cards and monsters in the other tabs, then tap Generate.\n\n" +
+                "Tap a card to select it. Tap a token, then an empty square, to move it. " +
+                "Pinch to zoom and drag to pan.",
+            color = MapColors.room,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun SelectionPanel(vm: AppViewModel, level: Level) {
+    val card = vm.selectedCardId?.let { level.card(it) }
+    val defs = vm.contentLookup
+    Surface(tonalElevation = 3.dp) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 260.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            if (card == null) {
+                LegendRow(level)
+                return@Column
+            }
+            val type = vm.cardTypeLookup[card.typeId]
+            val depth = level.depths()[card.id]
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "#${card.id} · ${type?.name ?: card.typeId}" + (depth?.let { " · $it doors in" } ?: ""),
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = vm::clearSelection) { Icon(Icons.Default.Close, "Close") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RoomRole.entries.forEach { role ->
+                    FilterChip(
+                        selected = card.role == role,
+                        onClick = { vm.setRole(card.id, role) },
+                        label = {
+                            Text(when (role) {
+                                RoomRole.NORMAL -> "Normal"
+                                RoomRole.ENTRANCE -> "Entrance"
+                                RoomRole.EXIT -> "Exit"
+                            })
+                        },
+                    )
+                }
+            }
+            val here = level.contents.filter { it.cardId == card.id }
+            for (p in here) {
+                val def = defs[p.defId]
+                val isSel = p.id == vm.selectedContentId
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(12.dp).background(kindColor(def?.kind), CircleShape))
+                    Spacer(Modifier.width(8.dp))
+                    var menu by remember(p.id) { mutableStateOf(false) }
+                    Box(Modifier.weight(1f)) {
+                        TextButton(onClick = { menu = true }) {
+                            Text(
+                                (def?.name ?: p.defId) + (def?.let { " (${it.strength})" } ?: "") +
+                                    if (isSel) "  ← tap a square to move" else "",
+                            )
+                        }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            vm.config.contentDefs.filter { it.kind == def?.kind }.forEach { d ->
+                                DropdownMenuItem(
+                                    text = { Text("${d.name} (${d.strength})") },
+                                    onClick = { vm.changeContentType(p.id, d.id); menu = false },
+                                )
+                            }
+                        }
+                    }
+                    IconButton(onClick = { vm.deleteContent(p.id) }) { Icon(Icons.Default.Delete, "Remove") }
+                }
+            }
+            AddContentButton(vm)
+            val cardDoors = level.doorsOf(card.id).sortedBy { it.other(card.id) }
+            if (cardDoors.isNotEmpty()) {
+                Text("Doors", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 8.dp))
+                for (d in cardDoors) DoorRow(vm, d, card.id)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DoorRow(vm: AppViewModel, door: Door, fromCardId: Int) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.align(Alignment.CenterVertically)) {
+            DoorSymbol(door.type, door.trapped)
+            Spacer(Modifier.width(4.dp))
+            Text("To #${door.other(fromCardId)}", style = MaterialTheme.typography.bodyMedium)
+        }
+        DoorType.entries.forEach { t ->
+            FilterChip(
+                selected = door.type == t,
+                onClick = { vm.setDoor(door, type = t) },
+                label = { Text(doorTypeLabel(t)) },
+            )
+        }
+        FilterChip(
+            selected = door.trapped,
+            onClick = { vm.setDoor(door, trapped = !door.trapped) },
+            label = { Text("Trap") },
+        )
+    }
+}
+
+fun doorTypeLabel(t: DoorType) = when (t) {
+    DoorType.NORMAL -> "Normal"
+    DoorType.HIDDEN -> "Hidden"
+    DoorType.LOCKED -> "Locked"
+}
+
+/** The same door symbol as on the map, at legend size. */
+@Composable
+private fun DoorSymbol(type: DoorType, trapped: Boolean) {
+    Canvas(Modifier.size(width = 28.dp, height = 14.dp)) {
+        val cell = size.width
+        // With a trap triangle the symbol is wider on the right, so shift it left to centre it.
+        val shift = if (trapped) cell * 0.135f else 0f
+        drawDoor(Offset(size.width / 2 - shift, size.height / 2), horizontalWall = true, cell = cell, type = type, trapped = trapped)
+    }
+}
+
+@Composable
+private fun AddContentButton(vm: AppViewModel) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { open = true }) {
+            Icon(Icons.Default.Add, null)
+            Spacer(Modifier.width(4.dp))
+            Text("Add monster / reward / trap")
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            ContentKind.entries.forEach { kind ->
+                val defs = vm.config.contentDefs.filter { it.kind == kind }
+                if (defs.isNotEmpty()) {
+                    Text(
+                        kindLabel(kind),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = kindColor(kind),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                    defs.forEach { d ->
+                        DropdownMenuItem(
+                            text = { Text("${d.name} (${d.strength})") },
+                            onClick = { vm.addContentToSelectedCard(d.id); open = false },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LegendRow(level: Level) {
+    val rooms = level.cards.count { it.kind == CardKind.ROOM }
+    val halls = level.cards.size - rooms
+    Text(
+        "${level.cards.size} cards ($rooms rooms, $halls corridors) · ${level.doors.size} doors " +
+            "(${level.doors.count { it.type == DoorType.HIDDEN }} hidden, " +
+            "${level.doors.count { it.type == DoorType.LOCKED }} locked, " +
+            "${level.doors.count { it.trapped }} trapped) · " +
+            "${level.exits.size} exit(s) · ${level.contents.size} tokens · seed ${level.seed}",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 4.dp)) {
+        LegendDot(MapColors.entrance, "Entrance")
+        LegendDot(MapColors.exit, "Exit")
+        LegendDot(MapColors.enemy, "Monster")
+        LegendDot(MapColors.reward, "Reward")
+        LegendDot(MapColors.trap, "Trap")
+    }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 4.dp)) {
+        LegendDoor(DoorType.NORMAL, false, "Door")
+        LegendDoor(DoorType.HIDDEN, false, "Hidden (found by searching)")
+        LegendDoor(DoorType.LOCKED, false, "Locked (break door)")
+        LegendDoor(DoorType.NORMAL, true, "Trapped")
+    }
+}
+
+@Composable
+private fun LegendDoor(type: DoorType, trapped: Boolean, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        DoorSymbol(type, trapped)
+        Spacer(Modifier.width(2.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+@Composable
+private fun LegendDot(color: androidx.compose.ui.graphics.Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(10.dp).background(color, CircleShape))
+        Spacer(Modifier.width(4.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+fun kindLabel(kind: ContentKind) = when (kind) {
+    ContentKind.ENEMY -> "Monsters"
+    ContentKind.REWARD -> "Rewards"
+    ContentKind.TRAP -> "Traps"
+}
+
+// ---------------------------------------------------------------- generate sheet
+
+@Composable
+private fun GenerateSheet(vm: AppViewModel, onDismiss: () -> Unit) {
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val s = vm.config.settings
+    val totalCards = vm.config.cardTypes.sumOf { it.count }
+    fun set(f: (GeneratorSettings) -> GeneratorSettings) = vm.updateSettings(f(s))
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Text("Generate level", style = MaterialTheme.typography.titleLarge)
+            Text(
+                "$totalCards room cards in your box",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
+            SliderRow("Cards in level", s.targetCards, 1..totalCards.coerceAtLeast(1)) { v -> set { it.copy(targetCards = v) } }
+            SliderRow("Exits", s.exitCount, 1..4) { v -> set { it.copy(exitCount = v) } }
+            SliderRow("Extra connections (loops)", s.extraConnections, 0..6) { v -> set { it.copy(extraConnections = v) } }
+            SliderRow("Branching", s.branching, 0..100, suffix = "%",
+                hint = "Low = long winding path, high = many side rooms") { v -> set { it.copy(branching = v) } }
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            SliderRow("Monsters", s.enemyCount, 0..20) { v -> set { it.copy(enemyCount = v) } }
+            SliderRow("Rewards", s.rewardCount, 0..12) { v -> set { it.copy(rewardCount = v) } }
+            SliderRow("Traps", s.trapCount, 0..10) { v -> set { it.copy(trapCount = v) } }
+            SliderRow("Difficulty", s.difficulty, 1..5) { v -> set { it.copy(difficulty = v) } }
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            SliderRow("Hidden doors", s.hiddenDoorChance, 0..100, suffix = "%",
+                hint = "Chance per door. Never on the way to an exit") { v -> set { it.copy(hiddenDoorChance = v) } }
+            SliderRow("Locked doors", s.lockedDoorChance, 0..100, suffix = "%",
+                hint = "Chance per door. Opened with a break-door throw") { v -> set { it.copy(lockedDoorChance = v) } }
+            SliderRow("Trapped doors", s.trappedDoorChance, 0..100, suffix = "%",
+                hint = "Chance per door, any type. May hurt whoever opens it") { v -> set { it.copy(trappedDoorChance = v) } }
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            SwitchRow("Strongest monster guards the exit", s.guardExit) { v -> set { it.copy(guardExit = v) } }
+            SwitchRow("Safe entrance (no monsters, traps or trapped doors)", s.safeEntrance) { v -> set { it.copy(safeEntrance = v) } }
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            var seedText by remember { mutableStateOf(s.seed?.toString() ?: "") }
+            OutlinedTextField(
+                value = seedText,
+                onValueChange = { t ->
+                    seedText = t.filter { it.isDigit() || it == '-' }
+                    set { it.copy(seed = seedText.toLongOrNull()) }
+                },
+                label = { Text("Seed (empty = random)") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(onClick = { vm.generate(); onDismiss() }, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Default.Refresh, null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("New layout")
+                }
+                OutlinedButton(
+                    onClick = { vm.rerollContent(); onDismiss() },
+                    enabled = vm.level != null,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Default.Star, null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Re-roll tokens & doors")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SliderRow(
+    label: String,
+    value: Int,
+    range: IntRange,
+    suffix: String = "",
+    hint: String? = null,
+    onChange: (Int) -> Unit,
+) {
+    val v = value.coerceIn(range.first, range.last)
+    Column(Modifier.padding(vertical = 2.dp)) {
+        Row {
+            Text(label, modifier = Modifier.weight(1f))
+            Text("$v$suffix", style = MaterialTheme.typography.labelLarge)
+        }
+        if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall)
+        if (range.last > range.first) {
+            androidx.compose.material3.Slider(
+                value = v.toFloat(),
+                onValueChange = { onChange(Math.round(it)) },
+                valueRange = range.first.toFloat()..range.last.toFloat(),
+                steps = (range.last - range.first - 1).coerceIn(0, 100),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SwitchRow(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Text(label, modifier = Modifier.weight(1f))
+        Switch(checked = value, onCheckedChange = onChange)
+    }
+}
