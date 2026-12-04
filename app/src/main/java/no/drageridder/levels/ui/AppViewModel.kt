@@ -17,6 +17,8 @@ import no.drageridder.levels.model.ContentKind
 import no.drageridder.levels.model.Defaults
 import no.drageridder.levels.model.Door
 import no.drageridder.levels.model.DoorType
+import no.drageridder.levels.model.Exploration
+import no.drageridder.levels.model.Explorer
 import no.drageridder.levels.model.GeneratorSettings
 import no.drageridder.levels.model.Level
 import no.drageridder.levels.model.RoomRole
@@ -127,6 +129,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun setLevel(l: Level, recordUndo: Boolean = true) {
+        stopPlay()
         val old = level
         if (recordUndo && old != null) {
             undoStack.addLast(old)
@@ -139,6 +142,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun undo() {
         val prev = undoStack.removeLastOrNull() ?: return
+        stopPlay()
         level = prev
         canUndo = undoStack.isNotEmpty()
         unsaved = true
@@ -210,6 +214,128 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         setLevel(l.copy(name = name.ifBlank { l.name }))
     }
 
+    // ------------------------------------------------------------ play mode (step-by-step exploration)
+
+    /** Non-null while playing: the map is unveiled step by step. */
+    var exploration by mutableStateOf<Exploration?>(null)
+        private set
+
+    /** Selected door (index into level.doors) in play mode. */
+    var playDoor by mutableStateOf<Int?>(null)
+        private set
+
+    /** Centre of the 3×3 search area in play mode. */
+    var playSearchCell by mutableStateOf<Pair<Int, Int>?>(null)
+        private set
+
+    /** Success chance for searches, in percent. Kept between searches. */
+    var searchChance by mutableStateOf(50)
+
+    /** Result of the last search, shown in the play panel. */
+    var lastSearch by mutableStateOf<String?>(null)
+        private set
+
+    /** One-shot "trap triggered" alert. */
+    var trapAlert by mutableStateOf<String?>(null)
+
+    val playing: Boolean get() = exploration != null
+
+    fun startPlay() {
+        val l = level ?: return
+        clearSelection()
+        exploration = Explorer.start(l)
+        playDoor = null
+        playSearchCell = null
+        lastSearch = null
+        trapAlert = null
+    }
+
+    fun stopPlay() {
+        exploration = null
+        playDoor = null
+        playSearchCell = null
+        lastSearch = null
+        trapAlert = null
+    }
+
+    /** Tap in play mode at grid point (gx, gy), in fractions of a square. */
+    fun playTap(gx: Float, gy: Float) {
+        val l = level ?: return
+        val ex = exploration ?: return
+        val door = Explorer.doorNear(l, ex, gx, gy)
+        if (door != null) {
+            playDoor = if (playDoor == door) null else door
+            playSearchCell = null
+            return
+        }
+        val cx = kotlin.math.floor(gx).toInt()
+        val cy = kotlin.math.floor(gy).toInt()
+        val card = l.cardAt(cx, cy)
+        playDoor = null
+        playSearchCell = if (card != null && card.id in ex.revealedCards && playSearchCell != (cx to cy)) cx to cy else null
+    }
+
+    fun clearPlaySelection() {
+        playDoor = null
+        playSearchCell = null
+    }
+
+    fun search() {
+        val l = level ?: return
+        val ex = exploration ?: return
+        val (cx, cy) = playSearchCell ?: return
+        val roll = Random.nextInt(1, 101)
+        val r = Explorer.search(l, ex, cx, cy, searchChance, roll, contentLookup)
+        exploration = r.exploration
+        lastSearch = r.describe()
+    }
+
+    fun setPlayDoorOpen(open: Boolean) {
+        val l = level ?: return
+        val ex = exploration ?: return
+        val i = playDoor ?: return
+        val r = Explorer.setDoorOpen(l, ex, i, open)
+        exploration = r.exploration
+        if (r.trapTriggered) {
+            val d = l.doors[i]
+            trapAlert = "The door between #${d.a} and #${d.b} was trapped. The trap is triggered!"
+        }
+    }
+
+    fun disarmPlayDoorTrap() {
+        val ex = exploration ?: return
+        val i = playDoor ?: return
+        exploration = Explorer.disarmDoorTrap(ex, i)
+        message = "Trap disarmed"
+    }
+
+    /**
+     * What the players can see: revealed cards, visible doors (trap marks only where known),
+     * and monsters/rewards plus any traps that have been found.
+     */
+    fun playView(): Level? {
+        val l = level ?: return null
+        val ex = exploration ?: return null
+        val defs = contentLookup
+        return l.copy(
+            cards = l.cards.filter { it.id in ex.revealedCards },
+            doors = Explorer.visibleDoors(l, ex).map { i -> playDoorView(l, ex, i) },
+            contents = l.contents.filter { Explorer.isContentVisible(ex, it, defs[it.defId]?.kind) },
+        )
+    }
+
+    /** The door as drawn in play mode: its trap mark only shows while the trap is known and still armed. */
+    fun playDoorView(l: Level, ex: Exploration, i: Int): Door {
+        val d = l.doors[i]
+        return d.copy(trapped = d.trapped && i in ex.knownDoorTraps && i !in ex.spentDoorTraps)
+    }
+
+    fun playOpenDoors(): Set<Door> {
+        val l = level ?: return emptySet()
+        val ex = exploration ?: return emptySet()
+        return ex.openDoors.map { playDoorView(l, ex, it) }.toSet()
+    }
+
     // ------------------------------------------------------------ persistence
 
     fun save() {
@@ -235,6 +361,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         snapshotDefs = saved.contentDefs
         undoStack.clear()
         canUndo = false
+        stopPlay()
         level = saved.level
         levelId = saved.id
         unsaved = false

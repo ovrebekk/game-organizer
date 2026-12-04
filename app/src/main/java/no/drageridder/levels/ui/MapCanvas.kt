@@ -33,6 +33,7 @@ import no.drageridder.levels.model.CardKind
 import no.drageridder.levels.model.ContentDef
 import no.drageridder.levels.model.ContentKind
 import no.drageridder.levels.model.Dir
+import no.drageridder.levels.model.Door
 import no.drageridder.levels.model.DoorType
 import no.drageridder.levels.model.Level
 import no.drageridder.levels.model.RoomRole
@@ -54,6 +55,7 @@ object MapColors {
     val hiddenDoor = Color(0xFFB39DDB)
     val doorTrap = Color(0xFFE53935)
     val selected = Color(0xFF4FC3F7)
+    val searchArea = Color(0x554FC3F7)
     val enemy = Color(0xFFC62828)
     val reward = Color(0xFFF9A825)
     val trap = Color(0xFF6A1B9A)
@@ -79,6 +81,18 @@ fun MapCanvas(
     selectedContentId: Int?,
     onTapCell: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
+    /** Bounds to lay out the view by. In play mode this is the whole level, so the view doesn't jump as rooms appear. */
+    fullBounds: IntArray? = null,
+    /** Play mode: doors drawn as opened. */
+    openDoors: Set<Door> = emptySet(),
+    /** Play mode: door highlighted as selected. */
+    selectedDoor: Door? = null,
+    /** Play mode: centre of the highlighted 3×3 search area. */
+    searchCell: Pair<Int, Int>? = null,
+    /** The view always fits at least this many squares across and down, so a single small room isn't huge. */
+    minCells: Int = 0,
+    /** If set, taps are reported as fractional grid coordinates here instead of to [onTapCell]. */
+    onTapPoint: ((Float, Float) -> Unit)? = null,
 ) {
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
@@ -86,15 +100,18 @@ fun MapCanvas(
     BoxWithConstraints(modifier.fillMaxSize()) {
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
-        val b = level.bounds()
+        val b = fullBounds ?: level.bounds()
         val cols = (b[2] - b[0]).coerceAtLeast(1)
         val rows = (b[3] - b[1]).coerceAtLeast(1)
         val margin = 0.6f
-        val fitCell = min(widthPx / (cols + 2 * margin), heightPx / (rows + 2 * margin))
+        val fitCell = min(
+            widthPx / (cols.coerceAtLeast(minCells) + 2 * margin),
+            heightPx / (rows.coerceAtLeast(minCells) + 2 * margin),
+        )
 
-        // View transform resets whenever a new layout (seed) is shown.
-        var zoom by remember(level.seed, cols, rows) { mutableFloatStateOf(1f) }
-        var pan by remember(level.seed, cols, rows) { mutableStateOf(Offset.Zero) }
+        // View transform resets whenever a new layout (seed) is shown, or the area to fit changes (play mode).
+        var zoom by remember(level.seed, b[0], b[1], cols, rows) { mutableFloatStateOf(1f) }
+        var pan by remember(level.seed, b[0], b[1], cols, rows) { mutableStateOf(Offset.Zero) }
 
         val cell = fitCell * zoom
         val originX = (widthPx - cols * fitCell) / 2f
@@ -108,6 +125,7 @@ fun MapCanvas(
         val currentOy by rememberUpdatedState(oy)
         val currentBounds by rememberUpdatedState(b)
         val currentOnTap by rememberUpdatedState(onTapCell)
+        val currentOnTapPoint by rememberUpdatedState(onTapPoint)
 
         Canvas(
             Modifier
@@ -126,14 +144,17 @@ fun MapCanvas(
                 .pointerInput(level.seed) {
                     detectTapGestures { pos ->
                         val c = currentCell
-                        val gx = floor((pos.x - currentOx) / c).toInt() + currentBounds[0]
-                        val gy = floor((pos.y - currentOy) / c).toInt() + currentBounds[1]
-                        currentOnTap(gx, gy)
+                        val fx = (pos.x - currentOx) / c + currentBounds[0]
+                        val fy = (pos.y - currentOy) / c + currentBounds[1]
+                        val point = currentOnTapPoint
+                        if (point != null) point(fx, fy)
+                        else currentOnTap(floor(fx).toInt(), floor(fy).toInt())
                     }
                 }
         ) {
             drawRect(MapColors.background)
-            drawLevel(level, defs, selectedCardId, selectedContentId, measurer, cell, ox, oy, b[0], b[1])
+            drawLevel(level, defs, selectedCardId, selectedContentId, measurer, cell, ox, oy, b[0], b[1],
+                b, openDoors, selectedDoor, searchCell)
         }
     }
 }
@@ -149,12 +170,16 @@ private fun DrawScope.drawLevel(
     oy: Float,
     minX: Int,
     minY: Int,
+    gridBounds: IntArray,
+    openDoors: Set<Door>,
+    selectedDoor: Door?,
+    searchCell: Pair<Int, Int>?,
 ) {
     fun sx(gx: Int) = ox + (gx - minX) * cell
     fun sy(gy: Int) = oy + (gy - minY) * cell
 
     // Grid dots for orientation.
-    val b = level.bounds()
+    val b = gridBounds
     for (gy in b[1] - 1..b[3] + 1) for (gx in b[0] - 1..b[2] + 1) {
         drawCircle(MapColors.gridDot, radius = cell * 0.03f + 1f, center = Offset(sx(gx), sy(gy)))
     }
@@ -194,12 +219,30 @@ private fun DrawScope.drawLevel(
         }
     }
 
+    // Play mode: the 3×3 search area, clipped to the cards the players can see.
+    if (searchCell != null) {
+        val (scx, scy) = searchCell
+        for (gy in scy - 1..scy + 1) for (gx in scx - 1..scx + 1) {
+            if (level.cardAt(gx, gy) == null) continue
+            drawRect(MapColors.searchArea, Offset(sx(gx), sy(gy)), Size(cell, cell))
+        }
+        drawRect(
+            MapColors.selected, Offset(sx(scx - 1), sy(scy - 1)), Size(cell * 3, cell * 3),
+            style = Stroke(width = cell * 0.04f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(cell * 0.12f, cell * 0.08f))),
+        )
+        drawRect(MapColors.selected, Offset(sx(scx), sy(scy)), Size(cell, cell), style = Stroke(width = cell * 0.06f))
+    }
+
     // Doors: a short bar straddling the shared wall. The symbol depends on the door type.
     for (d in level.doors) {
         val cx = sx(d.x) + cell / 2f
         val cy = sy(d.y) + cell / 2f
         val center = Offset(cx + d.dir.dx * cell / 2f, cy + d.dir.dy * cell / 2f)
-        drawDoor(center, horizontalWall = d.dir == Dir.N || d.dir == Dir.S, cell = cell, type = d.type, trapped = d.trapped)
+        drawDoor(
+            center, horizontalWall = d.dir == Dir.N || d.dir == Dir.S, cell = cell, type = d.type,
+            trapped = d.trapped, open = d in openDoors,
+        )
+        if (d == selectedDoor) drawCircle(MapColors.selected, cell * 0.32f, center, style = Stroke(cell * 0.07f))
     }
 
     // Monsters, rewards, traps.
@@ -236,8 +279,9 @@ private fun DrawScope.drawLevel(
  * - Locked: dark iron bar with a gold keyhole.
  * - Hidden: dashed, see-through purple outline (it isn't on the table until found).
  * - Trapped (any type): a red warning triangle next to the door.
+ * - Open (play mode): a hollow outline in the door's colour, so the way through is clear.
  */
-fun DrawScope.drawDoor(center: Offset, horizontalWall: Boolean, cell: Float, type: DoorType, trapped: Boolean) {
+fun DrawScope.drawDoor(center: Offset, horizontalWall: Boolean, cell: Float, type: DoorType, trapped: Boolean, open: Boolean = false) {
     val doorLen = cell * 0.42f
     val doorThick = cell * 0.2f
     val w = if (horizontalWall) doorLen else doorThick
@@ -245,7 +289,15 @@ fun DrawScope.drawDoor(center: Offset, horizontalWall: Boolean, cell: Float, typ
     val tl = Offset(center.x - w / 2, center.y - h / 2)
     val size = Size(w, h)
     val corner = CornerRadius(cell * 0.05f)
-    when (type) {
+    if (open) {
+        val color = when (type) {
+            DoorType.NORMAL -> MapColors.door
+            DoorType.LOCKED -> MapColors.lockedDoor
+            DoorType.HIDDEN -> MapColors.hiddenDoor
+        }
+        drawRoundRect(MapColors.room, tl, size, corner)
+        drawRoundRect(color, tl, size, corner, style = Stroke(width = (cell * 0.04f).coerceAtLeast(1.5f)))
+    } else when (type) {
         DoorType.NORMAL -> drawRoundRect(MapColors.door, tl, size, corner)
         DoorType.LOCKED -> {
             drawRoundRect(MapColors.lockedDoor, tl, size, corner)

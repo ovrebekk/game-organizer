@@ -29,6 +29,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
@@ -73,6 +75,8 @@ import no.drageridder.levels.model.CardKind
 import no.drageridder.levels.model.ContentKind
 import no.drageridder.levels.model.Door
 import no.drageridder.levels.model.DoorType
+import no.drageridder.levels.model.Exploration
+import no.drageridder.levels.model.Explorer
 import no.drageridder.levels.model.GeneratorSettings
 import no.drageridder.levels.model.Level
 import no.drageridder.levels.model.RoomRole
@@ -97,12 +101,17 @@ fun LevelScreen(vm: AppViewModel, snackbar: SnackbarHostState, bottomBar: @Compo
             TopAppBar(
                 title = {
                     Text(
-                        (level?.name ?: "Drageridder levels") + if (vm.unsaved && level != null) " •" else "",
+                        if (vm.playing) "Exploring: ${level?.name ?: ""}"
+                        else (level?.name ?: "Drageridder levels") + if (vm.unsaved && level != null) " •" else "",
                         maxLines = 1,
                     )
                 },
                 actions = {
-                    if (level != null) {
+                    if (level != null && vm.playing) {
+                        TextButton(onClick = vm::startPlay) { Text("Restart") }
+                        TextButton(onClick = vm::stopPlay) { Text("Stop") }
+                    } else if (level != null) {
+                        IconButton(onClick = vm::startPlay) { Icon(Icons.Default.PlayArrow, "Play: explore step by step") }
                         if (vm.canUndo) TextButton(onClick = vm::undo) { Text("Undo") }
                         IconButton(onClick = { showRename = true }) { Icon(Icons.Default.Edit, "Rename") }
                         IconButton(onClick = { showSetup = true }) { Icon(Icons.Default.Info, "Setup list") }
@@ -120,7 +129,7 @@ fun LevelScreen(vm: AppViewModel, snackbar: SnackbarHostState, bottomBar: @Compo
             )
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
+            if (!vm.playing) ExtendedFloatingActionButton(
                 onClick = { showGenerate = true },
                 icon = { Icon(Icons.Default.Refresh, null) },
                 text = { Text("Generate") },
@@ -133,21 +142,47 @@ fun LevelScreen(vm: AppViewModel, snackbar: SnackbarHostState, bottomBar: @Compo
             if (level == null) {
                 EmptyState(Modifier.weight(1f).fillMaxWidth())
             } else {
+                val view = vm.playView()
                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                    MapCanvas(
-                        level = level,
-                        defs = vm.contentLookup,
-                        selectedCardId = vm.selectedCardId,
-                        selectedContentId = vm.selectedContentId,
-                        onTapCell = vm::tapCell,
-                    )
+                    if (view != null) {
+                        val ex = vm.exploration
+                        MapCanvas(
+                            level = view,
+                            defs = vm.contentLookup,
+                            selectedCardId = null,
+                            selectedContentId = null,
+                            onTapCell = { _, _ -> },
+                            // Fit the revealed part only: starts zoomed in, zooms out as more is found.
+                            minCells = 5,
+                            openDoors = vm.playOpenDoors(),
+                            selectedDoor = vm.playDoor?.let { i -> ex?.let { vm.playDoorView(level, it, i) } },
+                            searchCell = vm.playSearchCell,
+                            onTapPoint = vm::playTap,
+                        )
+                    } else {
+                        MapCanvas(
+                            level = level,
+                            defs = vm.contentLookup,
+                            selectedCardId = vm.selectedCardId,
+                            selectedContentId = vm.selectedContentId,
+                            onTapCell = vm::tapCell,
+                        )
+                    }
                 }
-                SelectionPanel(vm, level)
+                if (view != null) PlayPanel(vm, level) else SelectionPanel(vm, level)
             }
         }
     }
 
     if (showGenerate) GenerateSheet(vm, onDismiss = { showGenerate = false })
+    vm.trapAlert?.let { text ->
+        AlertDialog(
+            onDismissRequest = { vm.trapAlert = null },
+            confirmButton = { TextButton(onClick = { vm.trapAlert = null }) { Text("OK") } },
+            title = { Text("Trap triggered!") },
+            text = { Text(text) },
+        )
+    }
     if (showSetup && level != null) {
         AlertDialog(
             onDismissRequest = { showSetup = false },
@@ -264,6 +299,170 @@ private fun SelectionPanel(vm: AppViewModel, level: Level) {
             }
         }
     }
+}
+
+@Composable
+private fun PlayPanel(vm: AppViewModel, level: Level) {
+    val ex = vm.exploration ?: return
+    val doorIndex = vm.playDoor
+    val door = doorIndex?.let { level.doors.getOrNull(it) }
+    val searchCell = vm.playSearchCell
+    Surface(tonalElevation = 3.dp) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 260.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Exploring · ${ex.revealedCards.size} of ${level.cards.size} cards found",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                if (door != null || searchCell != null) {
+                    IconButton(onClick = vm::clearPlaySelection) { Icon(Icons.Default.Close, "Close") }
+                }
+            }
+            when {
+                door != null && doorIndex != null -> {
+                    val isOpen = doorIndex in ex.openDoors
+                    val trapKnown = door.trapped && doorIndex in ex.knownDoorTraps && doorIndex !in ex.spentDoorTraps
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        DoorSymbol(door.type, trapKnown)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Door between #${door.a} and #${door.b}" + when (door.type) {
+                                DoorType.NORMAL -> ""
+                                DoorType.HIDDEN -> " (secret door)"
+                                DoorType.LOCKED -> " (locked)"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    if (door.type == DoorType.LOCKED && !isOpen) {
+                        Text("Locked: it takes a successful break-door throw to open it.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (trapKnown) {
+                        Text("This door is trapped.", style = MaterialTheme.typography.bodySmall, color = MapColors.doorTrap)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                        FilterChip(selected = !isOpen, onClick = { vm.setPlayDoorOpen(false) }, label = { Text("Closed") })
+                        FilterChip(selected = isOpen, onClick = { vm.setPlayDoorOpen(true) }, label = { Text("Opened") })
+                        if (trapKnown && !isOpen) {
+                            OutlinedButton(onClick = vm::disarmPlayDoorTrap) { Text("Trap disarmed") }
+                        }
+                    }
+                }
+                searchCell != null -> {
+                    TileDescription(vm, level, ex, searchCell)
+                    Text(
+                        "Search the 3×3 area around this square",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                    var chanceText by remember { mutableStateOf(vm.searchChance.toString()) }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(top = 4.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = chanceText,
+                            onValueChange = { t ->
+                                chanceText = t.filter { it.isDigit() }.take(3)
+                                chanceText.toIntOrNull()?.let { vm.searchChance = it.coerceIn(0, 100) }
+                            },
+                            label = { Text("Success %") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.width(130.dp),
+                        )
+                        Button(onClick = vm::search, enabled = chanceText.toIntOrNull() != null) {
+                            Icon(Icons.Default.Search, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Search")
+                        }
+                    }
+                }
+                else -> Text(
+                    "Tap a door to mark it opened or closed. Tap a square to see what is there, " +
+                        "and to search the 3×3 area around it for hidden doors and traps.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            vm.lastSearch?.let {
+                Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp))
+            }
+        }
+    }
+}
+
+/** What the players can see on the selected square and in its room (hidden things stay hidden). */
+@Composable
+private fun TileDescription(vm: AppViewModel, level: Level, ex: Exploration, cell: Pair<Int, Int>) {
+    val (x, y) = cell
+    val card = level.cardAt(x, y) ?: return
+    val defs = vm.contentLookup
+    val type = vm.cardTypeLookup[card.typeId]
+    val role = when (card.role) {
+        RoomRole.ENTRANCE -> " · Entrance"
+        RoomRole.EXIT -> " · Exit"
+        RoomRole.NORMAL -> ""
+    }
+    val kind = if (card.kind == CardKind.HALLWAY) "Corridor" else "Room"
+    Text(
+        "#${card.id} · ${type?.name ?: kind} (${card.w}×${card.h})$role",
+        style = MaterialTheme.typography.titleSmall,
+    )
+    val visible = level.contents.filter { it.cardId == card.id && Explorer.isContentVisible(ex, it, defs[it.defId]?.kind) }
+    val here = visible.firstOrNull { it.x == x && it.y == y }
+    if (here != null) {
+        val def = defs[here.defId]
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(12.dp).background(kindColor(def?.kind), CircleShape))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "This square: ${def?.name ?: here.defId}" +
+                    (def?.let { " (${kindName(it.kind)}, strength ${it.strength})" } ?: ""),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+    } else {
+        Text("This square: empty, as far as anyone can see.", style = MaterialTheme.typography.bodyMedium)
+    }
+    val others = visible.filter { it !== here }
+    if (others.isNotEmpty()) {
+        Text(
+            "Also in this ${kind.lowercase()}: " + others.joinToString { p ->
+                defs[p.defId]?.let { "${it.name} (${it.strength})" } ?: p.defId
+            },
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+    val doors = Explorer.visibleDoors(level, ex).filter { level.doors[it].connects(card.id) }
+    if (doors.isNotEmpty()) {
+        Text(
+            "Doors: " + doors.joinToString { i ->
+                val d = level.doors[i]
+                val tags = listOfNotNull(
+                    if (i in ex.openDoors) "open" else "closed",
+                    if (d.type == DoorType.LOCKED) "locked" else null,
+                    if (d.type == DoorType.HIDDEN) "secret" else null,
+                    if (d.trapped && i in ex.knownDoorTraps && i !in ex.spentDoorTraps) "trapped" else null,
+                )
+                "to #${d.other(card.id)} (${tags.joinToString(", ")})"
+            },
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+}
+
+private fun kindName(kind: ContentKind) = when (kind) {
+    ContentKind.ENEMY -> "monster"
+    ContentKind.REWARD -> "reward"
+    ContentKind.TRAP -> "trap"
 }
 
 @Composable
