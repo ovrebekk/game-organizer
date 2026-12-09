@@ -28,6 +28,10 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.layout.Layout
+import kotlin.math.max
+import kotlin.math.roundToInt
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import no.drageridder.levels.model.CardKind
 import no.drageridder.levels.model.ContentDef
@@ -57,11 +61,26 @@ object MapColors {
     val selected = Color(0xFF4FC3F7)
     val searchArea = Color(0x554FC3F7)
     val party = Color(0xFF1565C0)
+    /** One colour per player, chosen to stand apart from each other and from monster/reward/trap tokens. */
+    val players = listOf(
+        Color(0xFF1E88E5), // blue
+        Color(0xFF43A047), // green
+        Color(0xFFFDD835), // yellow
+        Color(0xFFD81B60), // pink
+        Color(0xFF00ACC1), // cyan
+        Color(0xFF8E24AA), // purple
+    )
+    fun player(index: Int) = players[((index % players.size) + players.size) % players.size]
+    /** Text colour that reads well on a player colour. */
+    fun onPlayer(index: Int) = if (player(index) == players[2]) Color.Black else Color.White
     val enemy = Color(0xFFC62828)
     val reward = Color(0xFFF9A825)
     val trap = Color(0xFF6A1B9A)
     val label = Color(0xFF4A3B2A)
 }
+
+/** A player drawn on the map in play mode. [color] indexes [MapColors.players]. */
+data class PlayerMarker(val cell: Pair<Int, Int>, val color: Int, val label: String, val active: Boolean)
 
 fun kindColor(kind: ContentKind?): Color = when (kind) {
     ContentKind.ENEMY -> MapColors.enemy
@@ -92,8 +111,12 @@ fun MapCanvas(
     searchCell: Pair<Int, Int>? = null,
     /** The view always fits at least this many squares across and down, so a single small room isn't huge. */
     minCells: Int = 0,
-    /** Play mode: the square the party is on. */
-    partyCell: Pair<Int, Int>? = null,
+    /** Play mode: the players on the map. */
+    players: List<PlayerMarker> = emptyList(),
+    /** Grid point (fractions of a square) to show [popup] next to. It follows pan and zoom. */
+    popupAt: Pair<Float, Float>? = null,
+    /** Content of a small card shown above (or below) [popupAt], kept on screen. */
+    popup: (@Composable () -> Unit)? = null,
     /** If set, taps are reported as fractional grid coordinates here instead of to [onTapCell]. */
     onTapPoint: ((Float, Float) -> Unit)? = null,
 ) {
@@ -157,7 +180,27 @@ fun MapCanvas(
         ) {
             drawRect(MapColors.background)
             drawLevel(level, defs, selectedCardId, selectedContentId, measurer, cell, ox, oy, b[0], b[1],
-                b, openDoors, selectedDoor, searchCell, partyCell)
+                b, openDoors, selectedDoor, searchCell, players)
+        }
+
+        if (popupAt != null && popup != null) {
+            val px = ox + (popupAt.first - b[0]) * cell
+            val py = oy + (popupAt.second - b[1]) * cell
+            val gap = cell * 0.6f + with(density) { 6.dp.toPx() }
+            // Fills the map but handles no touches itself, so taps outside the card still reach the map.
+            Layout(content = popup, modifier = Modifier.fillMaxSize()) { measurables, constraints ->
+                val loose = constraints.copy(minWidth = 0, minHeight = 0)
+                val placeables = measurables.map { it.measure(loose) }
+                layout(constraints.maxWidth, constraints.maxHeight) {
+                    for (p in placeables) {
+                        val x = (px - p.width / 2f).roundToInt().coerceIn(0, max(0, constraints.maxWidth - p.width))
+                        var y = (py - gap - p.height).roundToInt()
+                        if (y < 0) y = (py + gap).roundToInt()
+                        y = y.coerceIn(0, max(0, constraints.maxHeight - p.height))
+                        p.place(x, y)
+                    }
+                }
+            }
         }
     }
 }
@@ -177,7 +220,7 @@ private fun DrawScope.drawLevel(
     openDoors: Set<Door>,
     selectedDoor: Door?,
     searchCell: Pair<Int, Int>?,
-    partyCell: Pair<Int, Int>?,
+    players: List<PlayerMarker>,
 ) {
     fun sx(gx: Int) = ox + (gx - minX) * cell
     fun sy(gy: Int) = oy + (gy - minY) * cell
@@ -274,19 +317,24 @@ private fun DrawScope.drawLevel(
         drawText(layout, topLeft = Offset(center.x - layout.size.width / 2f, center.y - layout.size.height / 2f))
     }
 
-    // Play mode: the party, as a blue flag in the top-right corner of its square.
-    if (partyCell != null) {
-        val (px, py) = partyCell
-        val pole = Offset(sx(px) + cell * 0.72f, sy(py) + cell * 0.12f)
-        val poleEnd = Offset(pole.x, pole.y + cell * 0.36f)
-        drawLine(MapColors.party, pole, poleEnd, strokeWidth = (cell * 0.04f).coerceAtLeast(1.5f))
-        val flag = Path().apply {
-            moveTo(pole.x, pole.y)
-            lineTo(pole.x + cell * 0.2f, pole.y + cell * 0.08f)
-            lineTo(pole.x, pole.y + cell * 0.16f)
-            close()
-        }
-        drawPath(flag, MapColors.party)
+    // Play mode: the players. A pawn-like disc with a white rim and the player's number. On a square that also
+    // has a token, the player is drawn smaller in the corner so the token stays readable.
+    for (pl in players) {
+        val (px, py) = pl.cell
+        val shared = level.contentAt(px, py) != null
+        val r = if (shared) cell * 0.2f else cell * 0.32f
+        val center = if (shared) Offset(sx(px) + cell * 0.74f, sy(py) + cell * 0.26f)
+        else Offset(sx(px) + cell / 2f, sy(py) + cell / 2f)
+        if (pl.active) drawCircle(MapColors.selected, r * 1.35f, center, style = Stroke(cell * 0.07f))
+        drawCircle(Color.Black.copy(alpha = 0.35f), r * 1.08f, center + Offset(0f, r * 0.12f))
+        drawCircle(MapColors.player(pl.color), r, center)
+        drawCircle(Color.White, r, center, style = Stroke((r * 0.16f).coerceAtLeast(1.5f)))
+        val fontPx = (r * 1.1f).coerceIn(6f, 48f)
+        val layout = measurer.measure(
+            pl.label,
+            TextStyle(color = MapColors.onPlayer(pl.color), fontSize = (fontPx / density).sp, fontWeight = FontWeight.Bold),
+        )
+        drawText(layout, topLeft = Offset(center.x - layout.size.width / 2f, center.y - layout.size.height / 2f))
     }
 }
 

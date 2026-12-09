@@ -19,14 +19,35 @@ data class Exploration(
     val spentDoorTraps: Set<Int> = emptySet(),
     /** Trap tokens (content ids) that someone has stepped on. They are known from then on. */
     val sprungTraps: Set<Int> = emptySet(),
-    /** The square the party is on. Moves when they walk to a door, a search square, or are moved by hand. */
-    val party: Pair<Int, Int>? = null,
+    /** The heroes, each on its own square. */
+    val players: List<Player> = emptyList(),
+    /** Id of the player who acts: walks to doors, searches, and is moved by "Move here". */
+    val activePlayer: Int = 1,
+) {
+    fun player(id: Int): Player? = players.firstOrNull { it.id == id }
+    val active: Player? get() = player(activePlayer)
+    fun playerAt(cell: Pair<Int, Int>): Player? = players.firstOrNull { it.pos == cell }
+    fun withPlayer(p: Player) = copy(players = players.map { if (it.id == p.id) p else it })
+}
+
+/**
+ * One hero on the map. [color] is an index into the app's player colours.
+ * [pos] is null while the player waits outside because the entrance is full.
+ * Stats, equipment, face etc. will be added here later.
+ */
+data class Player(
+    val id: Int,
+    val name: String,
+    val color: Int,
+    val pos: Pair<Int, Int>?,
 )
 
-/** The party walked to a square. [sprung] are the hidden trap tokens they stepped on, in walking order. */
+/** A player walked to a square. [sprung] are the hidden trap tokens they stepped on, in walking order. */
 data class WalkResult(
     val exploration: Exploration,
     val sprung: List<PlacedContent>,
+    /** False if the player could not go there (another player stands there, or it isn't on the map). */
+    val moved: Boolean = true,
 )
 
 data class SearchResult(
@@ -57,14 +78,35 @@ data class DoorResult(
 )
 
 object Explorer {
-    /** Start a play-through: only the entrance card (or the first card, if none is marked) is shown. */
-    fun start(level: Level): Exploration {
+    const val MIN_PLAYERS = 1
+    const val MAX_PLAYERS = 6
+
+    /** The square players come in on: the middle of the entrance card. */
+    fun entryCell(level: Level): Pair<Int, Int>? =
+        (level.entrance ?: level.cards.firstOrNull())?.let { (it.x + (it.w - 1) / 2) to (it.y + (it.h - 1) / 2) }
+
+    /**
+     * Start a play-through: only the entrance card (or the first card, if none is marked) is shown.
+     * The players stand on separate squares of it, nearest the middle first. If it is too small,
+     * the rest wait outside until they are moved in.
+     */
+    fun start(level: Level, playerCount: Int = 1): Exploration {
         val first = level.entrance ?: level.cards.firstOrNull()
-        return Exploration(
-            revealedCards = setOfNotNull(first?.id),
-            party = first?.let { (it.x + (it.w - 1) / 2) to (it.y + (it.h - 1) / 2) },
+        val n = playerCount.coerceIn(MIN_PLAYERS, MAX_PLAYERS)
+        val entry = entryCell(level)
+        val cells = first?.cells().orEmpty().sortedWith(
+            compareBy({ c -> entry?.let { kotlin.math.abs(c.first - it.first) + kotlin.math.abs(c.second - it.second) } ?: 0 },
+                { it.second }, { it.first }),
         )
+        val players = (1..n).map { i -> Player(i, "Player $i", i - 1, cells.getOrNull(i - 1)) }
+        return Exploration(revealedCards = setOfNotNull(first?.id), players = players, activePlayer = 1)
     }
+
+    /** Squares where a player stands, apart from player [exceptId]. */
+    fun occupied(ex: Exploration, exceptId: Int? = null): Set<Pair<Int, Int>> =
+        ex.players.filter { it.id != exceptId }.mapNotNull { it.pos }.toSet()
+
+    fun isWalkable(level: Level, ex: Exploration, cell: Pair<Int, Int>) = walkable(level, ex, cell.first, cell.second)
 
     /** A trap token the players know about: found by a search, or stepped on. */
     fun isTrapKnown(ex: Exploration, contentId: Int) = contentId in ex.foundTraps || contentId in ex.sprungTraps
@@ -86,8 +128,9 @@ object Explorer {
     }
 
     /**
-     * The squares the party walks over from [from] to [to] (excluding [from], including [to]), or null if
+     * The squares a player walks over from [from] to [to] (excluding [from], including [to]), or null if
      * there is no way there. They take the shortest way, going around traps they know about when they can.
+     * Squares where other players stand can be jumped over, so they don't block the way.
      */
     fun path(level: Level, ex: Exploration, from: Pair<Int, Int>, to: Pair<Int, Int>, defs: Map<String, ContentDef>): List<Pair<Int, Int>>? {
         if (from == to) return emptyList()
@@ -126,26 +169,61 @@ object Explorer {
     }
 
     /**
-     * Move the party to [to]. Any hidden trap token (pit, spikes, ...) on the way is sprung and becomes known.
-     * If there is no way there through open doors, the party is simply placed there and nothing is sprung.
+     * Move player [playerId] to [to]. Two players can't share a square, but a player can jump over others
+     * on the way. Any hidden trap token (pit, spikes, ...) the player lands on along the way is sprung and
+     * becomes known. A player waiting outside comes in through the entrance. If there is no way there
+     * through open doors, the player is simply placed there and nothing is sprung.
      */
-    fun walk(level: Level, ex: Exploration, to: Pair<Int, Int>, defs: Map<String, ContentDef>): WalkResult {
-        if (!walkable(level, ex, to.first, to.second)) return WalkResult(ex, emptyList())
-        val from = ex.party ?: return WalkResult(ex.copy(party = to), emptyList())
-        val route = path(level, ex, from, to, defs) ?: return WalkResult(ex.copy(party = to), emptyList())
-        val sprung = route.mapNotNull { (x, y) ->
+    fun walk(level: Level, ex: Exploration, playerId: Int, to: Pair<Int, Int>, defs: Map<String, ContentDef>): WalkResult {
+        val p = ex.player(playerId) ?: return WalkResult(ex, emptyList(), moved = false)
+        if (!walkable(level, ex, to.first, to.second)) return WalkResult(ex, emptyList(), moved = false)
+        val others = occupied(ex, playerId)
+        if (to in others) return WalkResult(ex, emptyList(), moved = false)
+        val entry = entryCell(level)
+        val from = p.pos ?: entry ?: return WalkResult(ex.withPlayer(p.copy(pos = to)), emptyList())
+        // A player coming in from outside also steps on the entry square, unless someone stands there.
+        val enter = if (p.pos == null && from !in others) listOf(from) else emptyList()
+        val route = path(level, ex, from, to, defs)
+            ?: return WalkResult(ex.withPlayer(p.copy(pos = to)), emptyList())
+        val sprung = (enter + route).filter { it !in others }.distinct().mapNotNull { (x, y) ->
             level.contentAt(x, y)?.takeIf { defs[it.defId]?.kind == ContentKind.TRAP && !isTrapKnown(ex, it.id) }
         }
-        return WalkResult(ex.copy(party = to, sprungTraps = ex.sprungTraps + sprung.map { it.id }), sprung)
+        val next = ex.withPlayer(p.copy(pos = to))
+        return WalkResult(next.copy(sprungTraps = ex.sprungTraps + sprung.map { it.id }), sprung)
     }
 
-    /** The square in front of a door that the party walks to: the revealed side nearest the party. */
-    fun doorApproach(level: Level, ex: Exploration, index: Int, defs: Map<String, ContentDef>): Pair<Int, Int>? {
-        val d = level.doors.getOrNull(index) ?: return null
-        val sides = listOf(d.x to d.y, (d.x + d.dir.dx) to (d.y + d.dir.dy))
-            .filter { walkable(level, ex, it.first, it.second) }
-        val from = ex.party ?: return sides.firstOrNull()
+    /**
+     * The square in front of a door that player [playerId] walks to: the free revealed side nearest them.
+     * Null if every revealed side has another player on it (then that player is at the door already).
+     */
+    fun doorApproach(level: Level, ex: Exploration, index: Int, playerId: Int, defs: Map<String, ContentDef>): Pair<Int, Int>? {
+        val others = occupied(ex, playerId)
+        val sides = doorSides(level, ex, index).filter { it !in others }
+        val from = ex.player(playerId)?.pos ?: entryCell(level) ?: return sides.firstOrNull()
         return sides.minByOrNull { path(level, ex, from, it, defs)?.size ?: Int.MAX_VALUE }
+    }
+
+    /** The revealed squares on either side of a door. */
+    fun doorSides(level: Level, ex: Exploration, index: Int): List<Pair<Int, Int>> {
+        val d = level.doors.getOrNull(index) ?: return emptyList()
+        return listOf(d.x to d.y, (d.x + d.dir.dx) to (d.y + d.dir.dy)).filter { walkable(level, ex, it.first, it.second) }
+    }
+
+    /**
+     * Where player [playerId] stands to search the 3×3 area around (cx, cy): where they are if that is in
+     * the area, otherwise the nearest free square in it. Null if there is no free square to go to.
+     */
+    fun searchSpot(level: Level, ex: Exploration, cx: Int, cy: Int, playerId: Int, defs: Map<String, ContentDef>): Pair<Int, Int>? {
+        val p = ex.player(playerId) ?: return null
+        p.pos?.let { if (inArea(it.first, it.second, cx, cy)) return it }
+        val others = occupied(ex, playerId)
+        val cells = (cy - 1..cy + 1).flatMap { y -> (cx - 1..cx + 1).map { x -> x to y } }
+            .filter { walkable(level, ex, it.first, it.second) && it !in others }
+        val from = p.pos ?: entryCell(level) ?: return cells.firstOrNull()
+        return cells.minByOrNull { c ->
+            path(level, ex, from, c, defs)?.size?.let { it * 10 + kotlin.math.abs(c.first - cx) + kotlin.math.abs(c.second - cy) }
+                ?: (Int.MAX_VALUE - 10)
+        }
     }
 
     fun isDoorVisible(level: Level, ex: Exploration, index: Int): Boolean {

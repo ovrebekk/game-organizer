@@ -5,6 +5,7 @@ package no.drageridder.levels.ui
 import android.content.Intent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -66,6 +67,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
@@ -86,6 +88,7 @@ fun LevelScreen(vm: AppViewModel, snackbar: SnackbarHostState, bottomBar: @Compo
     var showGenerate by remember { mutableStateOf(false) }
     var showSetup by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
+    var showPlayStart by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val level = vm.level
 
@@ -108,10 +111,10 @@ fun LevelScreen(vm: AppViewModel, snackbar: SnackbarHostState, bottomBar: @Compo
                 },
                 actions = {
                     if (level != null && vm.playing) {
-                        TextButton(onClick = vm::startPlay) { Text("Restart") }
+                        TextButton(onClick = { showPlayStart = true }) { Text("Restart") }
                         TextButton(onClick = vm::stopPlay) { Text("Stop") }
                     } else if (level != null) {
-                        IconButton(onClick = vm::startPlay) { Icon(Icons.Default.PlayArrow, "Play: explore step by step") }
+                        IconButton(onClick = { showPlayStart = true }) { Icon(Icons.Default.PlayArrow, "Play: explore step by step") }
                         if (vm.canUndo) TextButton(onClick = vm::undo) { Text("Undo") }
                         IconButton(onClick = { showRename = true }) { Icon(Icons.Default.Edit, "Rename") }
                         IconButton(onClick = { showSetup = true }) { Icon(Icons.Default.Info, "Setup list") }
@@ -157,8 +160,13 @@ fun LevelScreen(vm: AppViewModel, snackbar: SnackbarHostState, bottomBar: @Compo
                             openDoors = vm.playOpenDoors(),
                             selectedDoor = vm.playDoor?.let { i -> ex?.let { vm.playDoorView(level, it, i) } },
                             searchCell = vm.playSearchCell,
-                            partyCell = ex?.party,
+                            players = ex?.players.orEmpty().mapNotNull { p ->
+                                p.pos?.let { PlayerMarker(it, p.color, p.id.toString(), p.id == ex?.activePlayer) }
+                            },
                             onTapPoint = vm::playTap,
+                            popupAt = vm.playDoor?.let { i -> level.doors.getOrNull(i)?.let { Explorer.doorCenter(it) } }
+                                ?: vm.playSearchCell?.let { (x, y) -> (x + 0.5f) to (y + 0.5f) },
+                            popup = { PlayPopup(vm, level) },
                         )
                     } else {
                         MapCanvas(
@@ -176,6 +184,28 @@ fun LevelScreen(vm: AppViewModel, snackbar: SnackbarHostState, bottomBar: @Compo
     }
 
     if (showGenerate) GenerateSheet(vm, onDismiss = { showGenerate = false })
+    if (showPlayStart && level != null) {
+        var count by remember { mutableStateOf(vm.playerCount) }
+        AlertDialog(
+            onDismissRequest = { showPlayStart = false },
+            confirmButton = { TextButton(onClick = { vm.startPlay(count); showPlayStart = false }) { Text("Start") } },
+            dismissButton = { TextButton(onClick = { showPlayStart = false }) { Text("Cancel") } },
+            title = { Text(if (vm.playing) "Restart exploration" else "Explore step by step") },
+            text = {
+                Column {
+                    Text("How many players?", style = MaterialTheme.typography.bodyMedium)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                        (2..6).forEach { n ->
+                            FilterChip(selected = count == n, onClick = { count = n }, label = { Text("$n") })
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 12.dp)) {
+                        (0 until count).forEach { PlayerDot(it, "${it + 1}") }
+                    }
+                }
+            },
+        )
+    }
     vm.trapAlert?.let { text ->
         AlertDialog(
             onDismissRequest = { vm.trapAlert = null },
@@ -305,69 +335,97 @@ private fun SelectionPanel(vm: AppViewModel, level: Level) {
 @Composable
 private fun PlayPanel(vm: AppViewModel, level: Level) {
     val ex = vm.exploration ?: return
+    Surface(tonalElevation = 3.dp) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Text(
+                "Exploring · ${ex.revealedCards.size} of ${level.cards.size} cards found",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            // Who acts: tap a player here or on the map.
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 2.dp)) {
+                for (p in ex.players) {
+                    FilterChip(
+                        selected = p.id == ex.activePlayer,
+                        onClick = { vm.selectPlayer(p.id) },
+                        leadingIcon = { PlayerDot(p.color, p.id.toString(), sizeDp = 18) },
+                        label = { Text(if (p.pos == null) "${p.name} (outside)" else p.name) },
+                    )
+                }
+            }
+            Text(
+                vm.lastSearch ?: ("Pick who acts, then tap a door or a square for commands. " +
+                    "Hidden pits and other traps on the way are sprung."),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+}
+
+/** Commands for the tapped door or square, shown in a small card next to it on the map. */
+@Composable
+private fun PlayPopup(vm: AppViewModel, level: Level) {
+    val ex = vm.exploration ?: return
     val doorIndex = vm.playDoor
     val door = doorIndex?.let { level.doors.getOrNull(it) }
     val searchCell = vm.playSearchCell
-    Surface(tonalElevation = 3.dp) {
+    if (door == null && searchCell == null) return
+    androidx.compose.material3.ElevatedCard(
+        Modifier
+            .width(280.dp)
+            // Swallow taps on the card so they don't select something on the map underneath.
+            .pointerInput(Unit) { detectTapGestures { } }
+    ) {
         Column(
             Modifier
-                .fillMaxWidth()
-                .heightIn(max = 260.dp)
+                .heightIn(max = 340.dp)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .padding(start = 12.dp, end = 4.dp, bottom = 10.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "Exploring · ${ex.revealedCards.size} of ${level.cards.size} cards found",
-                    style = MaterialTheme.typography.titleSmall,
+                    if (door != null) "Door" else "Square",
+                    style = MaterialTheme.typography.labelLarge,
                     modifier = Modifier.weight(1f),
                 )
-                if (door != null || searchCell != null) {
-                    IconButton(onClick = vm::clearPlaySelection) { Icon(Icons.Default.Close, "Close") }
-                }
+                IconButton(onClick = vm::clearPlaySelection) { Icon(Icons.Default.Close, "Close") }
             }
-            when {
-                door != null && doorIndex != null -> {
+            Column(Modifier.padding(end = 8.dp)) {
+                if (door != null && doorIndex != null) {
                     val isOpen = doorIndex in ex.openDoors
                     val trapKnown = door.trapped && doorIndex in ex.knownDoorTraps && doorIndex !in ex.spentDoorTraps
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         DoorSymbol(door.type, trapKnown)
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "Door between #${door.a} and #${door.b}" + when (door.type) {
+                            "Between #${door.a} and #${door.b}" + when (door.type) {
                                 DoorType.NORMAL -> ""
                                 DoorType.HIDDEN -> " (secret door)"
                                 DoorType.LOCKED -> " (locked)"
-                            },
+                            } + if (isOpen) " · open" else " · closed",
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     }
                     if (door.type == DoorType.LOCKED && !isOpen) {
-                        Text("Locked: it takes a successful break-door throw to open it.", style = MaterialTheme.typography.bodySmall)
+                        Text("Needs a successful break-door throw.", style = MaterialTheme.typography.bodySmall)
                     }
                     if (trapKnown) {
                         Text("This door is trapped.", style = MaterialTheme.typography.bodySmall, color = MapColors.doorTrap)
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
-                        FilterChip(selected = !isOpen, onClick = { vm.setPlayDoorOpen(false) }, label = { Text("Closed") })
-                        FilterChip(selected = isOpen, onClick = { vm.setPlayDoorOpen(true) }, label = { Text("Opened") })
-                        if (trapKnown && !isOpen) {
-                            OutlinedButton(onClick = vm::disarmPlayDoorTrap) { Text("Trap disarmed") }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                        if (isOpen) {
+                            OutlinedButton(onClick = { vm.setPlayDoorOpen(false) }) { Text("Close door") }
+                        } else {
+                            Button(onClick = { vm.setPlayDoorOpen(true) }) { Text("${vm.activePlayerName} opens") }
+                            if (trapKnown) OutlinedButton(onClick = vm::disarmPlayDoorTrap) { Text("Trap disarmed") }
                         }
                     }
-                }
-                searchCell != null -> {
+                } else if (searchCell != null) {
                     TileDescription(vm, level, ex, searchCell)
-                    Text(
-                        "Search the 3×3 area around this square",
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
                     var chanceText by remember { mutableStateOf(vm.searchChance.toString()) }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.padding(top = 4.dp),
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(top = 6.dp),
                     ) {
                         OutlinedTextField(
                             value = chanceText,
@@ -378,26 +436,39 @@ private fun PlayPanel(vm: AppViewModel, level: Level) {
                             label = { Text("Success %") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.width(130.dp),
+                            modifier = Modifier.width(110.dp),
                         )
                         Button(onClick = vm::search, enabled = chanceText.toIntOrNull() != null) {
                             Icon(Icons.Default.Search, null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Search")
+                            Spacer(Modifier.width(4.dp))
+                            Text("${vm.activePlayerName} searches")
                         }
                     }
+                    if (vm.lastSearchCell == searchCell) vm.lastSearch?.let {
+                        Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp))
+                    }
                 }
-                else -> Text(
-                    "Tap a door to mark it opened or closed. Tap a square to see what is there, " +
-                        "to move the party there, or to search the 3×3 area around it for hidden doors and traps. " +
-                        "The blue flag shows where the party is. Hidden pits and other traps on the way are sprung.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-            vm.lastSearch?.let {
-                Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp))
             }
         }
+    }
+}
+
+/** A player's coloured disc with their number, as on the map. */
+@Composable
+fun PlayerDot(color: Int, label: String, sizeDp: Int = 24) {
+    Box(
+        Modifier
+            .size(sizeDp.dp)
+            .background(androidx.compose.ui.graphics.Color.White, CircleShape)
+            .padding(2.dp)
+            .background(MapColors.player(color), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = MapColors.onPlayer(color),
+            style = if (sizeDp >= 24) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelSmall,
+        )
     }
 }
 
@@ -435,10 +506,23 @@ private fun TileDescription(vm: AppViewModel, level: Level, ex: Exploration, cel
     } else {
         Text("This square: empty, as far as anyone can see.", style = MaterialTheme.typography.bodyMedium)
     }
-    if (ex.party == cell) {
-        Text("The party is here.", style = MaterialTheme.typography.bodySmall, color = MapColors.party)
-    } else {
-        OutlinedButton(onClick = vm::movePartyHere, modifier = Modifier.padding(top = 2.dp)) { Text("Move party here") }
+    val standing = ex.playerAt(cell)
+    val active = ex.active
+    when {
+        standing != null && standing.id == ex.activePlayer ->
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
+                PlayerDot(standing.color, standing.id.toString(), sizeDp = 18)
+                Spacer(Modifier.width(6.dp))
+                Text("${standing.name} is here and acts next.", style = MaterialTheme.typography.bodySmall)
+            }
+        standing != null ->
+            Text("${standing.name} is standing here.", style = MaterialTheme.typography.bodySmall)
+        active != null ->
+            OutlinedButton(onClick = vm::moveActiveHere, modifier = Modifier.padding(top = 2.dp)) {
+                PlayerDot(active.color, active.id.toString(), sizeDp = 18)
+                Spacer(Modifier.width(6.dp))
+                Text("Move ${active.name} here")
+            }
     }
     val others = visible.filter { it !== here }
     if (others.isNotEmpty()) {

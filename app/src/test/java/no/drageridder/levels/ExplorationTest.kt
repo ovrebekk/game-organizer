@@ -139,35 +139,91 @@ class ExplorationTest {
         contents = listOf(PlacedContent(1, "pit", if (pitAt.first < 3) 1 else 2, pitAt.first, pitAt.second)),
     )
 
+    /** Exploration with a single player standing on [at]. */
+    private fun solo(l: Level, at: Pair<Int, Int>) =
+        Explorer.start(l, 1).let { it.withPlayer(it.players.single().copy(pos = at)) }
+
     @Test
-    fun partyStartsInTheEntrance() {
+    fun playersStartOnSeparateEntranceSquares() {
         val l = pitLevel()
-        assertEquals(1 to 0, Explorer.start(l).party)
+        val ex = Explorer.start(l, 2)
+        assertEquals(listOf(1 to 0, 0 to 0), ex.players.map { it.pos })
+        // Entrance has 3 squares: with 5 players, 2 wait outside.
+        val five = Explorer.start(l, 5)
+        assertEquals(3, five.players.count { it.pos != null })
+        assertEquals(5, five.players.map { it.color }.toSet().size)
+        assertEquals(1, five.activePlayer)
+    }
+
+    @Test
+    fun playersCannotShareASquareButCanJumpOverEachOther() {
+        val l = pitLevel(3 to 2)
+        // Players on (0,0), (1,0), (2,0); open the door so the corridor can be reached.
+        var ex = Explorer.setDoorOpen(l, Explorer.start(l, 3), 0, true).exploration
+        val p1 = ex.player(1)!!.pos!!
+        val p2 = ex.player(2)!!.pos!!
+        assertFalse(Explorer.walk(l, ex, 1, p2, defs).moved)
+        // Player 1 is in the middle; player 2 goes past to the corridor, over whoever is in the way.
+        val far = ex.players.first { it.pos != p1 && it.pos!!.first == 0 }
+        val r = Explorer.walk(l, ex, far.id, 3 to 0, defs)
+        assertTrue(r.moved)
+        assertEquals(3 to 0, r.exploration.player(far.id)!!.pos)
+        ex = r.exploration
+        assertEquals(3, ex.players.mapNotNull { it.pos }.toSet().size)
     }
 
     @Test
     fun walkingOverAHiddenPitSpringsIt() {
         val l = pitLevel()
-        var ex = Explorer.setDoorOpen(l, Explorer.start(l), 0, true).exploration
+        var ex = Explorer.setDoorOpen(l, Explorer.start(l, 1), 0, true).exploration
         val pit = l.contents.single()
         assertFalse(Explorer.isContentVisible(ex, pit, ContentKind.TRAP))
-        val r = Explorer.walk(l, ex, 3 to 2, defs)
+        val r = Explorer.walk(l, ex, 1, 3 to 2, defs)
         assertEquals(listOf(pit), r.sprung)
-        assertEquals(3 to 2, r.exploration.party)
+        assertEquals(3 to 2, r.exploration.active!!.pos)
         assertTrue(Explorer.isContentVisible(r.exploration, pit, ContentKind.TRAP))
         // Known now: walking back over it doesn't spring it again.
         ex = r.exploration
-        assertTrue(Explorer.walk(l, ex, 3 to 0, defs).sprung.isEmpty())
+        assertTrue(Explorer.walk(l, ex, 1, 3 to 0, defs).sprung.isEmpty())
+    }
+
+    @Test
+    fun jumpingOverAPlayerOnAHiddenPitDoesNotSpringIt() {
+        val l = pitLevel(1 to 0)
+        // Player 2 stands on the (still hidden) pit; player 1 jumps over it.
+        val ex0 = Explorer.start(l, 2)
+        val ex = ex0.withPlayer(ex0.player(1)!!.copy(pos = 0 to 0)).withPlayer(ex0.player(2)!!.copy(pos = 1 to 0))
+        assertTrue(Explorer.walk(l, ex, 1, 2 to 0, defs).sprung.isEmpty())
     }
 
     @Test
     fun walkingToTheDoorSpringsAPitInTheRoom() {
         val l = pitLevel(2 to 0)
-        val ex = Explorer.start(l).copy(party = 0 to 0)
-        val approach = Explorer.doorApproach(l, ex, 0, defs)
+        val ex = solo(l, 0 to 0)
+        val approach = Explorer.doorApproach(l, ex, 0, 1, defs)
         assertEquals(2 to 0, approach)
-        val r = Explorer.walk(l, ex, approach!!, defs)
+        val r = Explorer.walk(l, ex, 1, approach!!, defs)
         assertEquals(1, r.sprung.size)
+    }
+
+    @Test
+    fun doorApproachSkipsASideWhereAnotherPlayerStands() {
+        val l = pitLevel()
+        val ex0 = Explorer.start(l, 2)
+        val ex = ex0.withPlayer(ex0.player(1)!!.copy(pos = 0 to 0)).withPlayer(ex0.player(2)!!.copy(pos = 2 to 0))
+        assertNull(Explorer.doorApproach(l, ex, 0, 1, defs))
+    }
+
+    @Test
+    fun searchSpotIsInTheAreaAndFree() {
+        val l = Level(
+            "x", 1,
+            listOf(PlacedCard(1, "r", 0, 0, 5, 1, false, CardKind.ROOM, RoomRole.ENTRANCE)),
+            emptyList(), emptyList(),
+        )
+        val ex = solo(l, 0 to 0)
+        assertEquals(3 to 0, Explorer.searchSpot(l, ex, 4, 0, 1, defs))
+        assertEquals(0 to 0, Explorer.searchSpot(l, ex, 1, 0, 1, defs))
     }
 
     @Test
@@ -178,24 +234,24 @@ class ExplorationTest {
             emptyList(),
             listOf(PlacedContent(1, "pit", 1, 1, 1)),
         )
-        val ex = Explorer.start(l).copy(party = 0 to 1)
+        val ex = solo(l, 0 to 1)
         // Unknown: the straight way goes over it.
-        assertEquals(1, Explorer.walk(l, ex, 2 to 1, defs).sprung.size)
-        // Found by a search: the party goes around it.
+        assertEquals(1, Explorer.walk(l, ex, 1, 2 to 1, defs).sprung.size)
+        // Found by a search: the player goes around it.
         val found = Explorer.search(l, ex, 1, 1, 100, 1, defs).exploration
         val route = Explorer.path(l, found, 0 to 1, 2 to 1, defs)!!
         assertFalse((1 to 1) in route)
-        assertTrue(Explorer.walk(l, found, 2 to 1, defs).sprung.isEmpty())
+        assertTrue(Explorer.walk(l, found, 1, 2 to 1, defs).sprung.isEmpty())
     }
 
     @Test
     fun cannotWalkThroughAClosedDoor() {
         val l = pitLevel()
-        val ex = Explorer.start(l).copy(revealedCards = setOf(1, 2))
+        val ex = solo(l, 1 to 0).copy(revealedCards = setOf(1, 2))
         assertNull(Explorer.path(l, ex, 1 to 0, 3 to 2, defs))
-        // No way there: the party is just placed there and nothing is sprung.
-        val r = Explorer.walk(l, ex, 3 to 2, defs)
+        // No way there: the player is just placed there and nothing is sprung.
+        val r = Explorer.walk(l, ex, 1, 3 to 2, defs)
         assertTrue(r.sprung.isEmpty())
-        assertEquals(3 to 2, r.exploration.party)
+        assertEquals(3 to 2, r.exploration.active!!.pos)
     }
 }

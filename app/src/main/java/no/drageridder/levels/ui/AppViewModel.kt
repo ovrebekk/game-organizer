@@ -235,18 +235,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var lastSearch by mutableStateOf<String?>(null)
         private set
 
+    /** Square the last search was centred on, so its result can be shown in that square's popup. */
+    var lastSearchCell by mutableStateOf<Pair<Int, Int>?>(null)
+        private set
+
     /** One-shot "trap triggered" alert. */
     var trapAlert by mutableStateOf<String?>(null)
 
     val playing: Boolean get() = exploration != null
 
-    fun startPlay() {
+    /** Number of players for the next game (2–6). Kept between games. */
+    var playerCount by mutableStateOf(4)
+
+    fun startPlay(players: Int = playerCount) {
         val l = level ?: return
+        playerCount = players.coerceIn(2, Explorer.MAX_PLAYERS)
         clearSelection()
-        exploration = Explorer.start(l)
+        exploration = Explorer.start(l, playerCount)
         playDoor = null
         playSearchCell = null
         lastSearch = null
+        lastSearchCell = null
         trapAlert = null
     }
 
@@ -255,6 +264,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         playDoor = null
         playSearchCell = null
         lastSearch = null
+        lastSearchCell = null
         trapAlert = null
     }
 
@@ -272,21 +282,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val cy = kotlin.math.floor(gy).toInt()
         val card = l.cardAt(cx, cy)
         playDoor = null
-        playSearchCell = if (card != null && card.id in ex.revealedCards && playSearchCell != (cx to cy)) cx to cy else null
+        val cell = cx to cy
+        val standing = ex.playerAt(cell)
+        if (standing != null && standing.id != ex.activePlayer) {
+            // Tapping another player makes them the one who acts.
+            exploration = ex.copy(activePlayer = standing.id)
+            playSearchCell = cell
+            return
+        }
+        playSearchCell = if (card != null && card.id in ex.revealedCards && playSearchCell != cell) cell else null
     }
+
+    fun selectPlayer(id: Int) {
+        val ex = exploration ?: return
+        if (ex.player(id) != null) exploration = ex.copy(activePlayer = id)
+    }
+
+    val activePlayerName: String get() = exploration?.active?.name ?: "The party"
 
     fun clearPlaySelection() {
         playDoor = null
         playSearchCell = null
     }
 
-    /** Walk the party to (x, y), springing hidden traps on the way. Returns the alert lines for them. */
+    /** Walk the active player to (x, y), springing hidden traps on the way. Returns the alert lines for them. */
     private fun walkTo(to: Pair<Int, Int>, purpose: String): List<String> {
         val l = level ?: return emptyList()
         val ex = exploration ?: return emptyList()
-        val r = Explorer.walk(l, ex, to, contentLookup)
+        val who = activePlayerName
+        val r = Explorer.walk(l, ex, ex.activePlayer, to, contentLookup)
         exploration = r.exploration
-        return r.sprung.map { p -> trapText(p.defId, "$purpose, the party stepped on") }
+        if (!r.moved) message = ex.playerAt(to)?.let { "${it.name} is already standing there" } ?: "Can't go there"
+        return r.sprung.map { p -> trapText(p.defId, "$purpose, $who stepped on") }
     }
 
     private fun trapText(defId: String, lead: String): String {
@@ -300,8 +327,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun search() {
         val l = level ?: return
+        lastSearchCell = playSearchCell
         val (cx, cy) = playSearchCell ?: return
-        val alerts = walkTo(cx to cy, "On the way to the search square")
+        val alerts = exploration?.let { Explorer.searchSpot(l, it, cx, cy, it.activePlayer, contentLookup) }
+            ?.let { spot -> if (spot != exploration?.active?.pos) walkTo(spot, "On the way to search") else emptyList() }
+            .orEmpty()
         val ex = exploration ?: return
         val roll = Random.nextInt(1, 101)
         val r = Explorer.search(l, ex, cx, cy, searchChance, roll, contentLookup)
@@ -310,10 +340,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (alerts.isNotEmpty()) trapAlert = alerts.joinToString("\n\n")
     }
 
-    /** Move the party to the selected square by hand, e.g. when they walk somewhere without opening a door. */
-    fun movePartyHere() {
+    /** Move the active player to the selected square by hand. */
+    fun moveActiveHere() {
         val cell = playSearchCell ?: return
         val alerts = walkTo(cell, "Walking there")
+        playSearchCell = null
         if (alerts.isNotEmpty()) trapAlert = alerts.joinToString("\n\n")
     }
 
@@ -321,17 +352,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val l = level ?: return
         val i = playDoor ?: return
         val alerts = ArrayList<String>()
-        if (open && exploration?.let { i in it.openDoors } == false) {
-            exploration?.let { Explorer.doorApproach(l, it, i, contentLookup) }?.let {
-                alerts += walkTo(it, "On the way to the door")
+        var opener = activePlayerName
+        exploration?.let { ex0 ->
+            if (open && i !in ex0.openDoors) {
+                val sides = Explorer.doorSides(l, ex0, i)
+                val atDoor = ex0.active?.pos in sides
+                if (!atDoor) {
+                    val spot = Explorer.doorApproach(l, ex0, i, ex0.activePlayer, contentLookup)
+                    if (spot != null) {
+                        alerts += walkTo(spot, "On the way to the door")
+                    } else {
+                        // Another player already stands at the door: they open it.
+                        sides.firstNotNullOfOrNull { ex0.playerAt(it) }?.let { opener = it.name }
+                    }
+                }
             }
         }
         val ex = exploration ?: return
         val r = Explorer.setDoorOpen(l, ex, i, open)
         exploration = r.exploration
+        playDoor = null
         if (r.trapTriggered) {
             val d = l.doors[i]
-            alerts += "The door between #${d.a} and #${d.b} was trapped. The trap is triggered!"
+            alerts += "$opener opened the door between #${d.a} and #${d.b}. It was trapped, and the trap is triggered!"
         }
         if (alerts.isNotEmpty()) trapAlert = alerts.joinToString("\n\n")
     }
