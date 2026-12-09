@@ -17,6 +17,7 @@ import no.drageridder.levels.model.ContentKind
 import no.drageridder.levels.model.Defaults
 import no.drageridder.levels.model.Door
 import no.drageridder.levels.model.DoorType
+import no.drageridder.levels.model.ActionCost
 import no.drageridder.levels.model.Exploration
 import no.drageridder.levels.model.Explorer
 import no.drageridder.levels.model.GeneratorSettings
@@ -247,11 +248,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Number of players for the next game (2–6). Kept between games. */
     var playerCount by mutableStateOf(4)
 
-    fun startPlay(players: Int = playerCount) {
+    /** Action points each player gets per round in the next game. Kept between games. */
+    var actionPoints by mutableStateOf(ActionCost.DEFAULT_POINTS)
+
+    fun startPlay(players: Int = playerCount, points: Int = actionPoints) {
         val l = level ?: return
         playerCount = players.coerceIn(2, Explorer.MAX_PLAYERS)
+        actionPoints = points.coerceIn(1, 20)
         clearSelection()
-        exploration = Explorer.start(l, playerCount)
+        exploration = Explorer.start(l, playerCount, actionPoints)
         playDoor = null
         playSearchCell = null
         lastSearch = null
@@ -305,15 +310,64 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         playSearchCell = null
     }
 
-    /** Walk the active player to (x, y), springing hidden traps on the way. Returns the alert lines for them. */
-    private fun walkTo(to: Pair<Int, Int>, purpose: String): List<String> {
-        val l = level ?: return emptyList()
-        val ex = exploration ?: return emptyList()
-        val who = activePlayerName
-        val r = Explorer.walk(l, ex, ex.activePlayer, to, contentLookup)
-        exploration = r.exploration
-        if (!r.moved) message = ex.playerAt(to)?.let { "${it.name} is already standing there" } ?: "Can't go there"
-        return r.sprung.map { p -> trapText(p.defId, "$purpose, $who stepped on") }
+    /**
+     * Let the active player do something that costs [cost] action points at [spot], walking there first
+     * (one point per square). Returns the alerts for traps sprung on the way, or null if they can't do it,
+     * in which case the reason is shown and nothing changes.
+     */
+    private fun act(spot: Pair<Int, Int>?, cost: Int, purpose: String): List<String>? {
+        val l = level ?: return null
+        val ex = exploration ?: return null
+        val p = ex.active ?: return null
+        if (spot != null && spot != p.pos) {
+            val r = Explorer.walk(l, ex, p.id, spot, contentLookup, extraCost = cost)
+            if (!r.moved) {
+                message = r.reason
+                return null
+            }
+            exploration = Explorer.spend(r.exploration, p.id, cost)
+            return r.sprung.map { c -> trapText(c.defId, "$purpose, ${p.name} stepped on") }
+        }
+        if (p.points < cost) {
+            message = Explorer.notEnough(p, cost)
+            return null
+        }
+        exploration = Explorer.spend(ex, p.id, cost)
+        return emptyList()
+    }
+
+    private fun showAlerts(alerts: List<String>) {
+        if (alerts.isNotEmpty()) trapAlert = alerts.joinToString("\n\n")
+    }
+
+    /** Points the active player needs to do a [cost]-point action at [spot], walk included. Null if they can't get there. */
+    fun costAt(spot: Pair<Int, Int>?, cost: Int): Int? {
+        val l = level ?: return null
+        val ex = exploration ?: return null
+        val p = ex.active ?: return null
+        if (spot == null || spot == p.pos) return cost
+        return Explorer.moveCost(l, ex, p.id, spot, contentLookup)?.plus(cost)
+    }
+
+    fun moveCostTo(cell: Pair<Int, Int>): Int? = costAt(cell, 0)
+
+    fun searchSpotFor(cell: Pair<Int, Int>): Pair<Int, Int>? {
+        val l = level ?: return null
+        val ex = exploration ?: return null
+        return Explorer.searchSpot(l, ex, cell.first, cell.second, ex.activePlayer, contentLookup)
+    }
+
+    fun attackSpotFor(cell: Pair<Int, Int>): Pair<Int, Int>? {
+        val l = level ?: return null
+        val ex = exploration ?: return null
+        return Explorer.attackSpot(l, ex, ex.activePlayer, cell, contentLookup)
+    }
+
+    /** Where the active player stands to use door [i]. Null if they can't get to it. */
+    fun doorSpotFor(i: Int): Pair<Int, Int>? {
+        val l = level ?: return null
+        val ex = exploration ?: return null
+        return Explorer.doorApproach(l, ex, i, ex.activePlayer, contentLookup)
     }
 
     private fun trapText(defId: String, lead: String): String {
@@ -327,48 +381,93 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun search() {
         val l = level ?: return
-        lastSearchCell = playSearchCell
-        val (cx, cy) = playSearchCell ?: return
-        val alerts = exploration?.let { Explorer.searchSpot(l, it, cx, cy, it.activePlayer, contentLookup) }
-            ?.let { spot -> if (spot != exploration?.active?.pos) walkTo(spot, "On the way to search") else emptyList() }
-            .orEmpty()
+        val cell = playSearchCell ?: return
+        val spot = searchSpotFor(cell) ?: run { message = "${activePlayerName} can't get to a free square there"; return }
+        val alerts = act(spot, ActionCost.SEARCH, "On the way to search") ?: return
         val ex = exploration ?: return
+        lastSearchCell = cell
         val roll = Random.nextInt(1, 101)
-        val r = Explorer.search(l, ex, cx, cy, searchChance, roll, contentLookup)
+        val r = Explorer.search(l, ex, cell.first, cell.second, searchChance, roll, contentLookup)
         exploration = r.exploration
-        lastSearch = r.describe()
-        if (alerts.isNotEmpty()) trapAlert = alerts.joinToString("\n\n")
+        lastSearch = "${activePlayerName} searched. " + r.describe()
+        showAlerts(alerts)
     }
 
     /** Move the active player to the selected square by hand. */
     fun moveActiveHere() {
         val cell = playSearchCell ?: return
-        val alerts = walkTo(cell, "Walking there")
+        val alerts = act(cell, 0, "Walking there") ?: return
         playSearchCell = null
-        if (alerts.isNotEmpty()) trapAlert = alerts.joinToString("\n\n")
+        showAlerts(alerts)
     }
 
-    fun setPlayDoorOpen(open: Boolean) {
+    /** The active player attacks the monster on the selected square. The fight itself happens at the table. */
+    fun attack() {
+        val l = level ?: return
+        val cell = playSearchCell ?: return
+        val target = l.contentAt(cell.first, cell.second) ?: return
+        val spot = attackSpotFor(cell) ?: run { message = "${activePlayerName} can't get next to it"; return }
+        val alerts = act(spot, ActionCost.ATTACK, "On the way to attack") ?: return
+        val name = contentLookup[target.defId]?.name ?: "the monster"
+        message = "${activePlayerName} attacks the $name. Resolve the fight at the table."
+        showAlerts(alerts)
+    }
+
+    /** Take a monster off the map once the players have beaten it. Costs nothing. */
+    fun markDefeated() {
+        val l = level ?: return
+        val ex = exploration ?: return
+        val cell = playSearchCell ?: return
+        val target = l.contentAt(cell.first, cell.second) ?: return
+        exploration = Explorer.markDefeated(ex, target.id)
+    }
+
+    /** Hit points are tracked at the table; this just records them on the player's card. */
+    fun setPlayerHp(id: Int, hp: Int) {
+        val ex = exploration ?: return
+        exploration = Explorer.setHp(ex, id, hp)
+    }
+
+    fun nextRound() {
+        val ex = exploration ?: return
+        exploration = Explorer.nextRound(ex)
+        message = "Round ${ex.round + 1}: everyone has their action points back"
+    }
+
+    /** Open or close the selected door. A locked door must first be forced with [tryUnlock]. */
+    fun setPlayDoorOpen(open: Boolean) = useDoor(open, null)
+
+    /** The active player tried to open the selected locked door with a break-door throw. */
+    fun tryUnlock(succeeded: Boolean) = useDoor(open = true, unlockSucceeded = succeeded)
+
+    private fun useDoor(open: Boolean, unlockSucceeded: Boolean?) {
         val l = level ?: return
         val i = playDoor ?: return
-        val alerts = ArrayList<String>()
-        var opener = activePlayerName
-        exploration?.let { ex0 ->
-            if (open && i !in ex0.openDoors) {
-                val sides = Explorer.doorSides(l, ex0, i)
-                val atDoor = ex0.active?.pos in sides
-                if (!atDoor) {
-                    val spot = Explorer.doorApproach(l, ex0, i, ex0.activePlayer, contentLookup)
-                    if (spot != null) {
-                        alerts += walkTo(spot, "On the way to the door")
-                    } else {
-                        // Another player already stands at the door: they open it.
-                        sides.firstNotNullOfOrNull { ex0.playerAt(it) }?.let { opener = it.name }
-                    }
-                }
-            }
+        val ex0 = exploration ?: return
+        if (open == (i in ex0.openDoors)) return
+        if (open && unlockSucceeded == null && isLockedForPlay(i)) {
+            message = "The door is locked. It takes a break-door throw to open it."
+            return
         }
-        val ex = exploration ?: return
+        val spot = doorSpotFor(i) ?: run {
+            val blocker = Explorer.doorSides(l, ex0, i).firstNotNullOfOrNull { ex0.playerAt(it) }
+            message = if (blocker != null) "${blocker.name} is at the door. Pick them to use it."
+            else "${activePlayerName} can't get to that door"
+            return
+        }
+        val cost = when {
+            unlockSucceeded != null -> ActionCost.UNLOCK
+            open -> ActionCost.OPEN_DOOR
+            else -> ActionCost.CLOSE_DOOR
+        }
+        val opener = activePlayerName
+        val alerts = ArrayList(act(spot, cost, "On the way to the door") ?: return)
+        if (unlockSucceeded == false) {
+            message = "The lock held. $opener used ${ActionCost.UNLOCK} action points."
+            showAlerts(alerts)
+            return
+        }
+        val ex = exploration?.let { if (unlockSucceeded == true) it.copy(unlockedDoors = it.unlockedDoors + i) else it } ?: return
         val r = Explorer.setDoorOpen(l, ex, i, open)
         exploration = r.exploration
         playDoor = null
@@ -376,14 +475,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val d = l.doors[i]
             alerts += "$opener opened the door between #${d.a} and #${d.b}. It was trapped, and the trap is triggered!"
         }
-        if (alerts.isNotEmpty()) trapAlert = alerts.joinToString("\n\n")
+        showAlerts(alerts)
     }
 
+    /** A locked door that hasn't been forced open yet. */
+    fun isLockedForPlay(i: Int): Boolean {
+        val l = level ?: return false
+        val ex = exploration ?: return false
+        return l.doors.getOrNull(i)?.type == DoorType.LOCKED && i !in ex.unlockedDoors
+    }
+
+    /** The active player disarms the known trap on the selected door (after a successful throw at the table). */
     fun disarmPlayDoorTrap() {
-        val ex = exploration ?: return
         val i = playDoor ?: return
+        val spot = doorSpotFor(i) ?: run { message = "${activePlayerName} can't get to that door"; return }
+        val alerts = act(spot, ActionCost.UNLOCK, "On the way to the door") ?: return
+        val ex = exploration ?: return
         exploration = Explorer.disarmDoorTrap(ex, i)
         message = "Trap disarmed"
+        showAlerts(alerts)
     }
 
     /**

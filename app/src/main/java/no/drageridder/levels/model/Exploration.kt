@@ -23,6 +23,12 @@ data class Exploration(
     val players: List<Player> = emptyList(),
     /** Id of the player who acts: walks to doors, searches, and is moved by "Move here". */
     val activePlayer: Int = 1,
+    /** Round number, from 1. Every player's action points are refilled at the start of a round. */
+    val round: Int = 1,
+    /** Monsters (content ids) marked as defeated. They are taken off the map. */
+    val defeated: Set<Int> = emptySet(),
+    /** Locked doors that have been forced open. They open like normal doors from then on. */
+    val unlockedDoors: Set<Int> = emptySet(),
 ) {
     fun player(id: Int): Player? = players.firstOrNull { it.id == id }
     val active: Player? get() = player(activePlayer)
@@ -40,14 +46,46 @@ data class Player(
     val name: String,
     val color: Int,
     val pos: Pair<Int, Int>?,
-)
+    /** Action points the player gets each round. */
+    val maxPoints: Int = ActionCost.DEFAULT_POINTS,
+    /** Action points left this round. */
+    val points: Int = maxPoints,
+    val maxHp: Int = DEFAULT_HP,
+    val hp: Int = maxHp,
+    /** Placeholder stats shown on the player card. Rules for them come later. */
+    val attack: Int = 1,
+    val armor: Int = 0,
+    val xp: Int = 0,
+    /** Picture for the player card, e.g. an image file name. Null = placeholder. */
+    val portrait: String? = null,
+) {
+    companion object {
+        const val DEFAULT_HP = 8
+    }
+}
+
+/** What each action costs in action points. */
+object ActionCost {
+    const val DEFAULT_POINTS = 6
+    /** One square straight across, up or down. */
+    const val STEP = 1
+    const val OPEN_DOOR = 1
+    const val CLOSE_DOOR = 1
+    const val SEARCH = 3
+    const val ATTACK = 3
+    /** Trying to open a locked door (break-door throw), whether it works or not. */
+    const val UNLOCK = 3
+}
 
 /** A player walked to a square. [sprung] are the hidden trap tokens they stepped on, in walking order. */
 data class WalkResult(
     val exploration: Exploration,
     val sprung: List<PlacedContent>,
-    /** False if the player could not go there (another player stands there, or it isn't on the map). */
+    /** False if the player could not go there; [reason] says why. */
     val moved: Boolean = true,
+    val reason: String? = null,
+    /** Action points the walk cost. */
+    val cost: Int = 0,
 )
 
 data class SearchResult(
@@ -90,7 +128,7 @@ object Explorer {
      * The players stand on separate squares of it, nearest the middle first. If it is too small,
      * the rest wait outside until they are moved in.
      */
-    fun start(level: Level, playerCount: Int = 1): Exploration {
+    fun start(level: Level, playerCount: Int = 1, points: Int = ActionCost.DEFAULT_POINTS): Exploration {
         val first = level.entrance ?: level.cards.firstOrNull()
         val n = playerCount.coerceIn(MIN_PLAYERS, MAX_PLAYERS)
         val entry = entryCell(level)
@@ -98,7 +136,7 @@ object Explorer {
             compareBy({ c -> entry?.let { kotlin.math.abs(c.first - it.first) + kotlin.math.abs(c.second - it.second) } ?: 0 },
                 { it.second }, { it.first }),
         )
-        val players = (1..n).map { i -> Player(i, "Player $i", i - 1, cells.getOrNull(i - 1)) }
+        val players = (1..n).map { i -> Player(i, "Player $i", i - 1, cells.getOrNull(i - 1), maxPoints = points) }
         return Exploration(revealedCards = setOfNotNull(first?.id), players = players, activePlayer = 1)
     }
 
@@ -171,36 +209,94 @@ object Explorer {
     /**
      * Move player [playerId] to [to]. Two players can't share a square, but a player can jump over others
      * on the way. Any hidden trap token (pit, spikes, ...) the player lands on along the way is sprung and
-     * becomes known. A player waiting outside comes in through the entrance. If there is no way there
-     * through open doors, the player is simply placed there and nothing is sprung.
+     * becomes known. A player waiting outside comes in through the entrance. Each square costs one action
+     * point. The player doesn't move if there is no way there through open doors, or not enough points
+     * for the walk plus [extraCost].
      */
-    fun walk(level: Level, ex: Exploration, playerId: Int, to: Pair<Int, Int>, defs: Map<String, ContentDef>): WalkResult {
-        val p = ex.player(playerId) ?: return WalkResult(ex, emptyList(), moved = false)
-        if (!walkable(level, ex, to.first, to.second)) return WalkResult(ex, emptyList(), moved = false)
+    fun walk(
+        level: Level, ex: Exploration, playerId: Int, to: Pair<Int, Int>, defs: Map<String, ContentDef>,
+        /** Points the player also needs for what they do when they get there, e.g. 3 to search. */
+        extraCost: Int = 0,
+    ): WalkResult {
+        val p = ex.player(playerId) ?: return WalkResult(ex, emptyList(), moved = false, reason = "No such player")
+        val cost = moveCost(level, ex, playerId, to, defs)
+            ?: return WalkResult(ex, emptyList(), moved = false, reason = whyNot(level, ex, playerId, to))
+        if (p.points < cost + extraCost) {
+            return WalkResult(ex, emptyList(), moved = false, reason = notEnough(p, cost + extraCost))
+        }
+        if (cost == 0) return WalkResult(ex, emptyList())
         val others = occupied(ex, playerId)
-        if (to in others) return WalkResult(ex, emptyList(), moved = false)
-        val entry = entryCell(level)
-        val from = p.pos ?: entry ?: return WalkResult(ex.withPlayer(p.copy(pos = to)), emptyList())
+        val from = p.pos ?: entryCell(level)!!
         // A player coming in from outside also steps on the entry square, unless someone stands there.
-        val enter = if (p.pos == null && from !in others) listOf(from) else emptyList()
-        val route = path(level, ex, from, to, defs)
-            ?: return WalkResult(ex.withPlayer(p.copy(pos = to)), emptyList())
+        val enter = if (p.pos == null) listOf(from) else emptyList()
+        val route = path(level, ex, from, to, defs).orEmpty()
         val sprung = (enter + route).filter { it !in others }.distinct().mapNotNull { (x, y) ->
             level.contentAt(x, y)?.takeIf { defs[it.defId]?.kind == ContentKind.TRAP && !isTrapKnown(ex, it.id) }
         }
-        val next = ex.withPlayer(p.copy(pos = to))
-        return WalkResult(next.copy(sprungTraps = ex.sprungTraps + sprung.map { it.id }), sprung)
+        val next = ex.withPlayer(p.copy(pos = to, points = p.points - cost))
+        return WalkResult(next.copy(sprungTraps = ex.sprungTraps + sprung.map { it.id }), sprung, cost = cost)
     }
 
     /**
+     * Action points it costs player [playerId] to walk to [to]: one per square, plus one to come in
+     * if they wait outside. Null if they can't go there (no way through open doors, or someone stands there).
+     */
+    fun moveCost(level: Level, ex: Exploration, playerId: Int, to: Pair<Int, Int>, defs: Map<String, ContentDef>): Int? {
+        val p = ex.player(playerId) ?: return null
+        if (!walkable(level, ex, to.first, to.second)) return null
+        if (to in occupied(ex, playerId)) return null
+        if (p.pos == to) return 0
+        val from = p.pos ?: entryCell(level) ?: return null
+        val route = path(level, ex, from, to, defs) ?: return null
+        return route.size + if (p.pos == null) 1 else 0
+    }
+
+    private fun whyNot(level: Level, ex: Exploration, playerId: Int, to: Pair<Int, Int>): String =
+        when {
+            !walkable(level, ex, to.first, to.second) -> "Can't go there"
+            ex.playerAt(to)?.let { it.id != playerId } == true -> "${ex.playerAt(to)!!.name} is already standing there"
+            else -> "No way there through open doors"
+        }
+
+    fun notEnough(p: Player, need: Int) = "${p.name} needs $need action points but has ${p.points} left this round"
+
+    /** Take [n] action points from player [playerId]. */
+    fun spend(ex: Exploration, playerId: Int, n: Int): Exploration =
+        ex.player(playerId)?.let { ex.withPlayer(it.copy(points = (it.points - n).coerceAtLeast(0))) } ?: ex
+
+    /** Set player [playerId]'s hit points, kept between 0 and their maximum. */
+    fun setHp(ex: Exploration, playerId: Int, hp: Int): Exploration =
+        ex.player(playerId)?.let { ex.withPlayer(it.copy(hp = hp.coerceIn(0, it.maxHp))) } ?: ex
+
+    /** Start the next round: everyone gets their action points back. */
+    fun nextRound(ex: Exploration): Exploration =
+        ex.copy(round = ex.round + 1, players = ex.players.map { it.copy(points = it.maxPoints) })
+
+    /**
+     * Where player [playerId] stands to attack the monster on [target]: a free square next to it (straight
+     * across, not through a closed door). Their own square if they are next to it already. Null if none.
+     */
+    fun attackSpot(level: Level, ex: Exploration, playerId: Int, target: Pair<Int, Int>, defs: Map<String, ContentDef>): Pair<Int, Int>? {
+        val p = ex.player(playerId) ?: return null
+        val spots = Dir.entries.mapNotNull { d ->
+            val c = (target.first - d.dx) to (target.second - d.dy)
+            c.takeIf { walkable(level, ex, it.first, it.second) && canStep(level, ex, it.first, it.second, d) }
+        }
+        if (p.pos in spots) return p.pos
+        return spots.mapNotNull { c -> moveCost(level, ex, playerId, c, defs)?.let { c to it } }.minByOrNull { it.second }?.first
+    }
+
+    fun markDefeated(ex: Exploration, contentId: Int): Exploration = ex.copy(defeated = ex.defeated + contentId)
+
+    /**
      * The square in front of a door that player [playerId] walks to: the free revealed side nearest them.
-     * Null if every revealed side has another player on it (then that player is at the door already).
+     * Null if there is no free side they can walk to (e.g. another player already stands there).
      */
     fun doorApproach(level: Level, ex: Exploration, index: Int, playerId: Int, defs: Map<String, ContentDef>): Pair<Int, Int>? {
         val others = occupied(ex, playerId)
         val sides = doorSides(level, ex, index).filter { it !in others }
-        val from = ex.player(playerId)?.pos ?: entryCell(level) ?: return sides.firstOrNull()
-        return sides.minByOrNull { path(level, ex, from, it, defs)?.size ?: Int.MAX_VALUE }
+        ex.player(playerId)?.pos?.let { if (it in sides) return it }
+        return sides.mapNotNull { c -> moveCost(level, ex, playerId, c, defs)?.let { c to it } }.minByOrNull { it.second }?.first
     }
 
     /** The revealed squares on either side of a door. */
@@ -211,7 +307,7 @@ object Explorer {
 
     /**
      * Where player [playerId] stands to search the 3×3 area around (cx, cy): where they are if that is in
-     * the area, otherwise the nearest free square in it. Null if there is no free square to go to.
+     * the area, otherwise the nearest free square in it they can walk to. Null if there is none.
      */
     fun searchSpot(level: Level, ex: Exploration, cx: Int, cy: Int, playerId: Int, defs: Map<String, ContentDef>): Pair<Int, Int>? {
         val p = ex.player(playerId) ?: return null
@@ -219,11 +315,9 @@ object Explorer {
         val others = occupied(ex, playerId)
         val cells = (cy - 1..cy + 1).flatMap { y -> (cx - 1..cx + 1).map { x -> x to y } }
             .filter { walkable(level, ex, it.first, it.second) && it !in others }
-        val from = p.pos ?: entryCell(level) ?: return cells.firstOrNull()
-        return cells.minByOrNull { c ->
-            path(level, ex, from, c, defs)?.size?.let { it * 10 + kotlin.math.abs(c.first - cx) + kotlin.math.abs(c.second - cy) }
-                ?: (Int.MAX_VALUE - 10)
-        }
+        return cells.mapNotNull { c ->
+            moveCost(level, ex, playerId, c, defs)?.let { c to it * 10 + kotlin.math.abs(c.first - cx) + kotlin.math.abs(c.second - cy) }
+        }.minByOrNull { it.second }?.first
     }
 
     fun isDoorVisible(level: Level, ex: Exploration, index: Int): Boolean {
@@ -237,7 +331,7 @@ object Explorer {
 
     /** Monsters and rewards on revealed cards are shown. Trap tokens stay hidden until found. */
     fun isContentVisible(ex: Exploration, p: PlacedContent, kind: ContentKind?): Boolean =
-        p.cardId in ex.revealedCards && (kind != ContentKind.TRAP || isTrapKnown(ex, p.id))
+        p.cardId in ex.revealedCards && p.id !in ex.defeated && (kind != ContentKind.TRAP || isTrapKnown(ex, p.id))
 
     /** The screen position of a door's centre, in grid units. */
     fun doorCenter(d: Door): Pair<Float, Float> =

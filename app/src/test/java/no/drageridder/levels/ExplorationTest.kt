@@ -6,6 +6,7 @@ import no.drageridder.levels.model.Defaults
 import no.drageridder.levels.model.DoorType
 import no.drageridder.levels.model.Explorer
 import no.drageridder.levels.model.GeneratorSettings
+import no.drageridder.levels.model.ActionCost
 import no.drageridder.levels.model.CardKind
 import no.drageridder.levels.model.Dir
 import no.drageridder.levels.model.Door
@@ -249,9 +250,82 @@ class ExplorationTest {
         val l = pitLevel()
         val ex = solo(l, 1 to 0).copy(revealedCards = setOf(1, 2))
         assertNull(Explorer.path(l, ex, 1 to 0, 3 to 2, defs))
-        // No way there: the player is just placed there and nothing is sprung.
+        // No way there: the player stays put.
         val r = Explorer.walk(l, ex, 1, 3 to 2, defs)
-        assertTrue(r.sprung.isEmpty())
-        assertEquals(3 to 2, r.exploration.active!!.pos)
+        assertFalse(r.moved)
+        assertEquals(ex, r.exploration)
+    }
+
+    @Test
+    fun walkingCostsOnePointPerSquare() {
+        val l = pitLevel(3 to 2)
+        val ex = Explorer.setDoorOpen(l, solo(l, 0 to 0), 0, true).exploration
+        assertEquals(6, ex.active!!.points)
+        assertEquals(4, Explorer.moveCost(l, ex, 1, 3 to 1, defs))
+        val r = Explorer.walk(l, ex, 1, 3 to 1, defs)
+        assertEquals(4, r.cost)
+        assertEquals(2, r.exploration.active!!.points)
+        // 1 more square is fine, but not with a 3-point search on top.
+        assertFalse(Explorer.walk(l, r.exploration, 1, 3 to 2, defs, extraCost = ActionCost.SEARCH).moved)
+        assertTrue(Explorer.walk(l, r.exploration, 1, 3 to 0, defs).moved)
+    }
+
+    @Test
+    fun notEnoughPointsMeansNoMove() {
+        val l = pitLevel()
+        val ex0 = Explorer.setDoorOpen(l, Explorer.start(l, 1, points = 2), 0, true).exploration
+        val ex = ex0.withPlayer(ex0.active!!.copy(pos = 0 to 0))
+        val r = Explorer.walk(l, ex, 1, 3 to 0, defs)
+        assertFalse(r.moved)
+        assertNotNull(r.reason)
+        assertEquals(0 to 0, r.exploration.active!!.pos)
+    }
+
+    @Test
+    fun nextRoundRefillsEveryone() {
+        val l = pitLevel()
+        var ex = Explorer.start(l, 3)
+        ex = Explorer.spend(ex, 1, 5)
+        ex = Explorer.spend(ex, 2, 3)
+        assertEquals(listOf(1, 3, 6), ex.players.map { it.points })
+        ex = Explorer.nextRound(ex)
+        assertEquals(2, ex.round)
+        assertEquals(listOf(6, 6, 6), ex.players.map { it.points })
+    }
+
+    @Test
+    fun outsidePlayerPaysToComeIn() {
+        val l = pitLevel()
+        val ex = Explorer.start(l, 4)
+        val outside = ex.players.single { it.pos == null }
+        // Entry is (1,0), taken; coming in costs 1 and walking to... all 3 entrance squares are taken.
+        assertNull(Explorer.moveCost(l, ex, outside.id, 1 to 0, defs))
+        val opened = Explorer.setDoorOpen(l, ex, 0, true).exploration
+        assertEquals(1 + 2, Explorer.moveCost(l, opened, outside.id, 3 to 0, defs))
+    }
+
+    @Test
+    fun hitPointsStartAtEightAndStayInRange() {
+        val l = pitLevel()
+        var ex = Explorer.start(l, 2)
+        assertEquals(listOf(8, 8), ex.players.map { it.hp })
+        ex = Explorer.setHp(ex, 2, 3)
+        assertEquals(3, ex.player(2)!!.hp)
+        assertEquals(0, Explorer.setHp(ex, 2, -4).player(2)!!.hp)
+        assertEquals(8, Explorer.setHp(ex, 2, 20).player(2)!!.hp)
+    }
+
+    @Test
+    fun attackSpotIsNextToTheMonster() {
+        val l = Level(
+            "x", 1,
+            listOf(PlacedCard(1, "r", 0, 0, 4, 1, false, CardKind.ROOM, RoomRole.ENTRANCE)),
+            emptyList(),
+            listOf(PlacedContent(1, "goblin", 1, 3, 0)),
+        )
+        val ex = solo(l, 0 to 0)
+        assertEquals(2 to 0, Explorer.attackSpot(l, ex, 1, 3 to 0, defs))
+        val beaten = Explorer.markDefeated(ex, 1)
+        assertFalse(Explorer.isContentVisible(beaten, l.contents.single(), ContentKind.ENEMY))
     }
 }

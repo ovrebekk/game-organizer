@@ -5,6 +5,9 @@ package no.drageridder.levels.ui
 import android.content.Intent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +34,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
@@ -73,6 +77,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import no.drageridder.levels.model.ActionCost
 import no.drageridder.levels.model.CardKind
 import no.drageridder.levels.model.ContentKind
 import no.drageridder.levels.model.Door
@@ -81,6 +86,7 @@ import no.drageridder.levels.model.Exploration
 import no.drageridder.levels.model.Explorer
 import no.drageridder.levels.model.GeneratorSettings
 import no.drageridder.levels.model.Level
+import no.drageridder.levels.model.Player
 import no.drageridder.levels.model.RoomRole
 
 @Composable
@@ -186,9 +192,10 @@ fun LevelScreen(vm: AppViewModel, snackbar: SnackbarHostState, bottomBar: @Compo
     if (showGenerate) GenerateSheet(vm, onDismiss = { showGenerate = false })
     if (showPlayStart && level != null) {
         var count by remember { mutableStateOf(vm.playerCount) }
+        var points by remember { mutableStateOf(vm.actionPoints) }
         AlertDialog(
             onDismissRequest = { showPlayStart = false },
-            confirmButton = { TextButton(onClick = { vm.startPlay(count); showPlayStart = false }) { Text("Start") } },
+            confirmButton = { TextButton(onClick = { vm.startPlay(count, points); showPlayStart = false }) { Text("Start") } },
             dismissButton = { TextButton(onClick = { showPlayStart = false }) { Text("Cancel") } },
             title = { Text(if (vm.playing) "Restart exploration" else "Explore step by step") },
             text = {
@@ -201,6 +208,10 @@ fun LevelScreen(vm: AppViewModel, snackbar: SnackbarHostState, bottomBar: @Compo
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 12.dp)) {
                         (0 until count).forEach { PlayerDot(it, "${it + 1}") }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 12.dp)) {
+                        Text("Action points per round", modifier = Modifier.weight(1f))
+                        Stepper(points, 1..20) { points = it }
                     }
                 }
             },
@@ -336,26 +347,137 @@ private fun SelectionPanel(vm: AppViewModel, level: Level) {
 private fun PlayPanel(vm: AppViewModel, level: Level) {
     val ex = vm.exploration ?: return
     Surface(tonalElevation = 3.dp) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text(
-                "Exploring · ${ex.revealedCards.size} of ${level.cards.size} cards found",
-                style = MaterialTheme.typography.titleSmall,
-            )
-            // Who acts: tap a player here or on the map.
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 2.dp)) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Round ${ex.round} · ${ex.revealedCards.size} of ${level.cards.size} cards found",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        vm.lastSearch ?: "Tap a card to pick who acts, then tap a door or square on the map.",
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2,
+                    )
+                }
+                Button(onClick = vm::nextRound) { Text("Next round") }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
                 for (p in ex.players) {
-                    FilterChip(
-                        selected = p.id == ex.activePlayer,
-                        onClick = { vm.selectPlayer(p.id) },
-                        leadingIcon = { PlayerDot(p.color, p.id.toString(), sizeDp = 18) },
-                        label = { Text(if (p.pos == null) "${p.name} (outside)" else p.name) },
+                    PlayerCard(
+                        p, active = p.id == ex.activePlayer,
+                        onSelect = { vm.selectPlayer(p.id) },
+                        onSetHp = { vm.setPlayerHp(p.id, it) },
                     )
                 }
             }
-            Text(
-                vm.lastSearch ?: ("Pick who acts, then tap a door or a square for commands. " +
-                    "Hidden pits and other traps on the way are sprung."),
-                style = MaterialTheme.typography.bodySmall,
+        }
+    }
+}
+
+/**
+ * A player's card, laid out like a trading card: name on top, picture, action point tokens down the
+ * left side, hit point tokens down the right, and a text box with stats at the bottom.
+ * Tap the card to pick the player. Tap a hit point token to set their hit points to it
+ * (tap the last full one again to take one off).
+ */
+@Composable
+private fun PlayerCard(p: Player, active: Boolean, onSelect: () -> Unit, onSetHp: (Int) -> Unit) {
+    val color = MapColors.player(p.color)
+    val frame = if (active) MapColors.selected else color
+    val parchment = androidx.compose.ui.graphics.Color(0xFFF3E9D2)
+    val ink = androidx.compose.ui.graphics.Color(0xFF2E2318)
+    val shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp)
+    Column(
+        Modifier
+            .width(150.dp)
+            .height(214.dp)
+            .background(frame, shape)
+            .padding(if (active) 4.dp else 3.dp)
+            .background(androidx.compose.ui.graphics.Color(0xFF2A241E), androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+            .clickable(onClick = onSelect)
+            .padding(5.dp),
+    ) {
+        // Name bar.
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(parchment, androidx.compose.foundation.shape.RoundedCornerShape(4.dp))
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+            PlayerDot(p.color, p.id.toString(), sizeDp = 16)
+            Spacer(Modifier.width(4.dp))
+            Text(p.name, color = ink, style = MaterialTheme.typography.labelLarge, maxLines = 1, modifier = Modifier.weight(1f))
+            if (p.pos == null) Text("outside", color = ink, style = MaterialTheme.typography.labelSmall)
+        }
+        // Picture with action points on the left and hit points on the right.
+        Row(
+            Modifier.fillMaxWidth().weight(1f).padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TokenColumn(total = p.maxPoints, filled = p.points, color = MapColors.selected, label = "AP")
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxSize()
+                    .padding(horizontal = 4.dp)
+                    .background(
+                        androidx.compose.ui.graphics.Brush.verticalGradient(listOf(color.copy(alpha = 0.85f), color.copy(alpha = 0.35f))),
+                        androidx.compose.foundation.shape.RoundedCornerShape(4.dp),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                // Placeholder until real pictures are added (Player.portrait).
+                Icon(
+                    Icons.Default.Person, contentDescription = "Picture of ${p.name}",
+                    tint = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.fillMaxSize(0.7f),
+                )
+            }
+            TokenColumn(
+                total = p.maxHp, filled = p.hp, color = MapColors.enemy, label = "HP",
+                onTap = { i -> onSetHp(if (p.hp == i + 1) i else i + 1) },
+            )
+        }
+        // Stats text box.
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(parchment, androidx.compose.foundation.shape.RoundedCornerShape(4.dp))
+                .padding(horizontal = 5.dp, vertical = 3.dp),
+        ) {
+            Text("Attack ${p.attack} · Armor ${p.armor}", color = ink, style = MaterialTheme.typography.labelMedium)
+            Text("XP ${p.xp} · AP ${p.points}/${p.maxPoints} · HP ${p.hp}/${p.maxHp}", color = ink, style = MaterialTheme.typography.labelSmall)
+        }
+    }
+}
+
+/** A column of round tokens, full for [filled] and hollow for the rest, top to bottom. */
+@Composable
+private fun TokenColumn(total: Int, filled: Int, color: androidx.compose.ui.graphics.Color, label: String, onTap: ((Int) -> Unit)? = null) {
+    // Shrink the tokens when there are many, so the column still fits beside the picture.
+    val size = when {
+        total <= 8 -> 11.dp
+        total <= 11 -> 8.dp
+        else -> 6.dp
+    }
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, color = androidx.compose.ui.graphics.Color.White, style = MaterialTheme.typography.labelSmall)
+        for (i in 0 until total) {
+            val full = i < filled
+            var m = Modifier.size(size)
+            if (onTap != null) m = m.clickable { onTap(i) }
+            Box(
+                if (full) m.background(color, CircleShape)
+                else m.background(androidx.compose.ui.graphics.Color.Transparent, CircleShape)
+                    .border(1.dp, color.copy(alpha = 0.7f), CircleShape),
             )
         }
     }
@@ -405,18 +527,29 @@ private fun PlayPopup(vm: AppViewModel, level: Level) {
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     }
-                    if (door.type == DoorType.LOCKED && !isOpen) {
-                        Text("Needs a successful break-door throw.", style = MaterialTheme.typography.bodySmall)
+                    val locked = vm.isLockedForPlay(doorIndex)
+                    if (locked && !isOpen) {
+                        Text(
+                            "Locked. Make the break-door throw at the table, then tap the result.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
                     if (trapKnown) {
                         Text("This door is trapped.", style = MaterialTheme.typography.bodySmall, color = MapColors.doorTrap)
                     }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                        val spot = vm.doorSpotFor(doorIndex)
+                        fun ap(cost: Int) = vm.costAt(spot, cost)?.let { " · $it AP" } ?: ""
                         if (isOpen) {
-                            OutlinedButton(onClick = { vm.setPlayDoorOpen(false) }) { Text("Close door") }
+                            OutlinedButton(onClick = { vm.setPlayDoorOpen(false) }) { Text("Close door${ap(ActionCost.CLOSE_DOOR)}") }
+                        } else if (locked) {
+                            Button(onClick = { vm.tryUnlock(true) }) { Text("Forced open${ap(ActionCost.UNLOCK)}") }
+                            OutlinedButton(onClick = { vm.tryUnlock(false) }) { Text("Lock held${ap(ActionCost.UNLOCK)}") }
                         } else {
-                            Button(onClick = { vm.setPlayDoorOpen(true) }) { Text("${vm.activePlayerName} opens") }
-                            if (trapKnown) OutlinedButton(onClick = vm::disarmPlayDoorTrap) { Text("Trap disarmed") }
+                            Button(onClick = { vm.setPlayDoorOpen(true) }) { Text("${vm.activePlayerName} opens${ap(ActionCost.OPEN_DOOR)}") }
+                        }
+                        if (trapKnown && !isOpen) {
+                            OutlinedButton(onClick = vm::disarmPlayDoorTrap) { Text("Trap disarmed${ap(ActionCost.UNLOCK)}") }
                         }
                     }
                 } else if (searchCell != null) {
@@ -441,7 +574,8 @@ private fun PlayPopup(vm: AppViewModel, level: Level) {
                         Button(onClick = vm::search, enabled = chanceText.toIntOrNull() != null) {
                             Icon(Icons.Default.Search, null)
                             Spacer(Modifier.width(4.dp))
-                            Text("${vm.activePlayerName} searches")
+                            Text("${vm.activePlayerName} searches" +
+                                (vm.searchSpotFor(searchCell)?.let { vm.costAt(it, ActionCost.SEARCH) }?.let { " · $it AP" } ?: ""))
                         }
                     }
                     if (vm.lastSearchCell == searchCell) vm.lastSearch?.let {
@@ -521,8 +655,15 @@ private fun TileDescription(vm: AppViewModel, level: Level, ex: Exploration, cel
             OutlinedButton(onClick = vm::moveActiveHere, modifier = Modifier.padding(top = 2.dp)) {
                 PlayerDot(active.color, active.id.toString(), sizeDp = 18)
                 Spacer(Modifier.width(6.dp))
-                Text("Move ${active.name} here")
+                Text("Move ${active.name} here" + (vm.moveCostTo(cell)?.let { " · $it AP" } ?: ""))
             }
+    }
+    if (here != null && defs[here.defId]?.kind == ContentKind.ENEMY && active != null) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 2.dp)) {
+            val cost = vm.attackSpotFor(cell)?.let { vm.costAt(it, ActionCost.ATTACK) }
+            Button(onClick = vm::attack) { Text("${active.name} attacks" + (cost?.let { " · $it AP" } ?: "")) }
+            OutlinedButton(onClick = vm::markDefeated) { Text("Defeated") }
+        }
     }
     val others = visible.filter { it !== here }
     if (others.isNotEmpty()) {
