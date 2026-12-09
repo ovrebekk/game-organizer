@@ -17,6 +17,16 @@ data class Exploration(
     val knownDoorTraps: Set<Int> = emptySet(),
     /** Trapped doors whose trap has gone off or been disarmed, so it can't trigger again. */
     val spentDoorTraps: Set<Int> = emptySet(),
+    /** Trap tokens (content ids) that someone has stepped on. They are known from then on. */
+    val sprungTraps: Set<Int> = emptySet(),
+    /** The square the party is on. Moves when they walk to a door, a search square, or are moved by hand. */
+    val party: Pair<Int, Int>? = null,
+)
+
+/** The party walked to a square. [sprung] are the hidden trap tokens they stepped on, in walking order. */
+data class WalkResult(
+    val exploration: Exploration,
+    val sprung: List<PlacedContent>,
 )
 
 data class SearchResult(
@@ -50,7 +60,92 @@ object Explorer {
     /** Start a play-through: only the entrance card (or the first card, if none is marked) is shown. */
     fun start(level: Level): Exploration {
         val first = level.entrance ?: level.cards.firstOrNull()
-        return Exploration(revealedCards = setOfNotNull(first?.id))
+        return Exploration(
+            revealedCards = setOfNotNull(first?.id),
+            party = first?.let { (it.x + (it.w - 1) / 2) to (it.y + (it.h - 1) / 2) },
+        )
+    }
+
+    /** A trap token the players know about: found by a search, or stepped on. */
+    fun isTrapKnown(ex: Exploration, contentId: Int) = contentId in ex.foundTraps || contentId in ex.sprungTraps
+
+    private fun walkable(level: Level, ex: Exploration, x: Int, y: Int): Boolean =
+        level.cardAt(x, y)?.let { it.id in ex.revealedCards } == true
+
+    /** Can the party step from (x, y) one square in [dir]? Inside a card always; between cards only through an open door. */
+    private fun canStep(level: Level, ex: Exploration, x: Int, y: Int, dir: Dir): Boolean {
+        val nx = x + dir.dx
+        val ny = y + dir.dy
+        if (!walkable(level, ex, nx, ny)) return false
+        val from = level.cardAt(x, y) ?: return false
+        if (from.contains(nx, ny)) return true
+        return ex.openDoors.any { i ->
+            val d = level.doors[i]
+            (d.x == x && d.y == y && d.dir == dir) || (d.x == nx && d.y == ny && d.dir == dir.opposite)
+        }
+    }
+
+    /**
+     * The squares the party walks over from [from] to [to] (excluding [from], including [to]), or null if
+     * there is no way there. They take the shortest way, going around traps they know about when they can.
+     */
+    fun path(level: Level, ex: Exploration, from: Pair<Int, Int>, to: Pair<Int, Int>, defs: Map<String, ContentDef>): List<Pair<Int, Int>>? {
+        if (from == to) return emptyList()
+        if (!walkable(level, ex, to.first, to.second)) return null
+        val knownTraps = level.contents
+            .filter { defs[it.defId]?.kind == ContentKind.TRAP && isTrapKnown(ex, it.id) }
+            .map { it.x to it.y }.toSet()
+        val dist = HashMap<Pair<Int, Int>, Int>()
+        val prev = HashMap<Pair<Int, Int>, Pair<Int, Int>>()
+        val queue = java.util.PriorityQueue<Pair<Int, Pair<Int, Int>>>(compareBy { it.first })
+        dist[from] = 0
+        queue.add(0 to from)
+        while (queue.isNotEmpty()) {
+            val (d, cur) = queue.poll()
+            if (d > (dist[cur] ?: Int.MAX_VALUE)) continue
+            if (cur == to) break
+            for (dir in Dir.entries) {
+                if (!canStep(level, ex, cur.first, cur.second, dir)) continue
+                val next = (cur.first + dir.dx) to (cur.second + dir.dy)
+                val cost = d + if (next in knownTraps && next != to) 100 else 1
+                if (cost < (dist[next] ?: Int.MAX_VALUE)) {
+                    dist[next] = cost
+                    prev[next] = cur
+                    queue.add(cost to next)
+                }
+            }
+        }
+        if (to !in dist) return null
+        val out = ArrayList<Pair<Int, Int>>()
+        var c = to
+        while (c != from) {
+            out.add(c)
+            c = prev.getValue(c)
+        }
+        return out.reversed()
+    }
+
+    /**
+     * Move the party to [to]. Any hidden trap token (pit, spikes, ...) on the way is sprung and becomes known.
+     * If there is no way there through open doors, the party is simply placed there and nothing is sprung.
+     */
+    fun walk(level: Level, ex: Exploration, to: Pair<Int, Int>, defs: Map<String, ContentDef>): WalkResult {
+        if (!walkable(level, ex, to.first, to.second)) return WalkResult(ex, emptyList())
+        val from = ex.party ?: return WalkResult(ex.copy(party = to), emptyList())
+        val route = path(level, ex, from, to, defs) ?: return WalkResult(ex.copy(party = to), emptyList())
+        val sprung = route.mapNotNull { (x, y) ->
+            level.contentAt(x, y)?.takeIf { defs[it.defId]?.kind == ContentKind.TRAP && !isTrapKnown(ex, it.id) }
+        }
+        return WalkResult(ex.copy(party = to, sprungTraps = ex.sprungTraps + sprung.map { it.id }), sprung)
+    }
+
+    /** The square in front of a door that the party walks to: the revealed side nearest the party. */
+    fun doorApproach(level: Level, ex: Exploration, index: Int, defs: Map<String, ContentDef>): Pair<Int, Int>? {
+        val d = level.doors.getOrNull(index) ?: return null
+        val sides = listOf(d.x to d.y, (d.x + d.dir.dx) to (d.y + d.dir.dy))
+            .filter { walkable(level, ex, it.first, it.second) }
+        val from = ex.party ?: return sides.firstOrNull()
+        return sides.minByOrNull { path(level, ex, from, it, defs)?.size ?: Int.MAX_VALUE }
     }
 
     fun isDoorVisible(level: Level, ex: Exploration, index: Int): Boolean {
@@ -64,7 +159,7 @@ object Explorer {
 
     /** Monsters and rewards on revealed cards are shown. Trap tokens stay hidden until found. */
     fun isContentVisible(ex: Exploration, p: PlacedContent, kind: ContentKind?): Boolean =
-        p.cardId in ex.revealedCards && (kind != ContentKind.TRAP || p.id in ex.foundTraps)
+        p.cardId in ex.revealedCards && (kind != ContentKind.TRAP || isTrapKnown(ex, p.id))
 
     /** The screen position of a door's centre, in grid units. */
     fun doorCenter(d: Door): Pair<Float, Float> =
@@ -98,7 +193,7 @@ object Explorer {
         }.toSet()
         val found = ex.foundDoors + newDoors
         val newTokens = level.contents.filter { p ->
-            defs[p.defId]?.kind == ContentKind.TRAP && p.id !in ex.foundTraps &&
+            defs[p.defId]?.kind == ContentKind.TRAP && !isTrapKnown(ex, p.id) &&
                 p.cardId in ex.revealedCards && inArea(p.x, p.y, cx, cy)
         }.map { it.id }.toSet()
         val afterDoors = ex.copy(foundDoors = found)

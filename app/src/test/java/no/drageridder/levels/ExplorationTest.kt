@@ -6,7 +6,13 @@ import no.drageridder.levels.model.Defaults
 import no.drageridder.levels.model.DoorType
 import no.drageridder.levels.model.Explorer
 import no.drageridder.levels.model.GeneratorSettings
+import no.drageridder.levels.model.CardKind
+import no.drageridder.levels.model.Dir
+import no.drageridder.levels.model.Door
 import no.drageridder.levels.model.Level
+import no.drageridder.levels.model.PlacedCard
+import no.drageridder.levels.model.PlacedContent
+import no.drageridder.levels.model.RoomRole
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -121,5 +127,75 @@ class ExplorationTest {
         val r = Explorer.setDoorOpen(l, ex, far, true)
         assertEquals(ex, r.exploration)
         assertNull(r.revealedCard)
+    }
+    /** Entrance 3x1 at (0,0)-(2,0), door east to a 1x3 corridor at (3,0)-(3,2). A pit in the corridor at (3,1). */
+    private fun pitLevel(pitAt: Pair<Int, Int> = 3 to 1): Level = Level(
+        name = "pit", seed = 1,
+        cards = listOf(
+            PlacedCard(1, "r", 0, 0, 3, 1, false, CardKind.ROOM, RoomRole.ENTRANCE),
+            PlacedCard(2, "h", 3, 0, 1, 3, false, CardKind.HALLWAY),
+        ),
+        doors = listOf(Door(1, 2, 2, 0, Dir.E)),
+        contents = listOf(PlacedContent(1, "pit", if (pitAt.first < 3) 1 else 2, pitAt.first, pitAt.second)),
+    )
+
+    @Test
+    fun partyStartsInTheEntrance() {
+        val l = pitLevel()
+        assertEquals(1 to 0, Explorer.start(l).party)
+    }
+
+    @Test
+    fun walkingOverAHiddenPitSpringsIt() {
+        val l = pitLevel()
+        var ex = Explorer.setDoorOpen(l, Explorer.start(l), 0, true).exploration
+        val pit = l.contents.single()
+        assertFalse(Explorer.isContentVisible(ex, pit, ContentKind.TRAP))
+        val r = Explorer.walk(l, ex, 3 to 2, defs)
+        assertEquals(listOf(pit), r.sprung)
+        assertEquals(3 to 2, r.exploration.party)
+        assertTrue(Explorer.isContentVisible(r.exploration, pit, ContentKind.TRAP))
+        // Known now: walking back over it doesn't spring it again.
+        ex = r.exploration
+        assertTrue(Explorer.walk(l, ex, 3 to 0, defs).sprung.isEmpty())
+    }
+
+    @Test
+    fun walkingToTheDoorSpringsAPitInTheRoom() {
+        val l = pitLevel(2 to 0)
+        val ex = Explorer.start(l).copy(party = 0 to 0)
+        val approach = Explorer.doorApproach(l, ex, 0, defs)
+        assertEquals(2 to 0, approach)
+        val r = Explorer.walk(l, ex, approach!!, defs)
+        assertEquals(1, r.sprung.size)
+    }
+
+    @Test
+    fun foundPitIsNotSprungAndIsWalkedAroundWhenPossible() {
+        val l = Level(
+            "x", 1,
+            listOf(PlacedCard(1, "r", 0, 0, 3, 3, false, CardKind.ROOM, RoomRole.ENTRANCE)),
+            emptyList(),
+            listOf(PlacedContent(1, "pit", 1, 1, 1)),
+        )
+        val ex = Explorer.start(l).copy(party = 0 to 1)
+        // Unknown: the straight way goes over it.
+        assertEquals(1, Explorer.walk(l, ex, 2 to 1, defs).sprung.size)
+        // Found by a search: the party goes around it.
+        val found = Explorer.search(l, ex, 1, 1, 100, 1, defs).exploration
+        val route = Explorer.path(l, found, 0 to 1, 2 to 1, defs)!!
+        assertFalse((1 to 1) in route)
+        assertTrue(Explorer.walk(l, found, 2 to 1, defs).sprung.isEmpty())
+    }
+
+    @Test
+    fun cannotWalkThroughAClosedDoor() {
+        val l = pitLevel()
+        val ex = Explorer.start(l).copy(revealedCards = setOf(1, 2))
+        assertNull(Explorer.path(l, ex, 1 to 0, 3 to 2, defs))
+        // No way there: the party is just placed there and nothing is sprung.
+        val r = Explorer.walk(l, ex, 3 to 2, defs)
+        assertTrue(r.sprung.isEmpty())
+        assertEquals(3 to 2, r.exploration.party)
     }
 }

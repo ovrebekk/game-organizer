@@ -280,26 +280,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         playSearchCell = null
     }
 
+    /** Walk the party to (x, y), springing hidden traps on the way. Returns the alert lines for them. */
+    private fun walkTo(to: Pair<Int, Int>, purpose: String): List<String> {
+        val l = level ?: return emptyList()
+        val ex = exploration ?: return emptyList()
+        val r = Explorer.walk(l, ex, to, contentLookup)
+        exploration = r.exploration
+        return r.sprung.map { p -> trapText(p.defId, "$purpose, the party stepped on") }
+    }
+
+    private fun trapText(defId: String, lead: String): String {
+        val def = contentLookup[defId]
+        val name = def?.name ?: defId
+        val effect = def?.effect?.trim().orEmpty().ifEmpty {
+            "Resolve the ${name.lowercase()} (strength ${def?.strength ?: "?"}) by the game's rules."
+        }
+        return "$lead a hidden ${name.lowercase()}! $effect"
+    }
+
     fun search() {
         val l = level ?: return
-        val ex = exploration ?: return
         val (cx, cy) = playSearchCell ?: return
+        val alerts = walkTo(cx to cy, "On the way to the search square")
+        val ex = exploration ?: return
         val roll = Random.nextInt(1, 101)
         val r = Explorer.search(l, ex, cx, cy, searchChance, roll, contentLookup)
         exploration = r.exploration
         lastSearch = r.describe()
+        if (alerts.isNotEmpty()) trapAlert = alerts.joinToString("\n\n")
+    }
+
+    /** Move the party to the selected square by hand, e.g. when they walk somewhere without opening a door. */
+    fun movePartyHere() {
+        val cell = playSearchCell ?: return
+        val alerts = walkTo(cell, "Walking there")
+        if (alerts.isNotEmpty()) trapAlert = alerts.joinToString("\n\n")
     }
 
     fun setPlayDoorOpen(open: Boolean) {
         val l = level ?: return
-        val ex = exploration ?: return
         val i = playDoor ?: return
+        val alerts = ArrayList<String>()
+        if (open && exploration?.let { i in it.openDoors } == false) {
+            exploration?.let { Explorer.doorApproach(l, it, i, contentLookup) }?.let {
+                alerts += walkTo(it, "On the way to the door")
+            }
+        }
+        val ex = exploration ?: return
         val r = Explorer.setDoorOpen(l, ex, i, open)
         exploration = r.exploration
         if (r.trapTriggered) {
             val d = l.doors[i]
-            trapAlert = "The door between #${d.a} and #${d.b} was trapped. The trap is triggered!"
+            alerts += "The door between #${d.a} and #${d.b} was trapped. The trap is triggered!"
         }
+        if (alerts.isNotEmpty()) trapAlert = alerts.joinToString("\n\n")
     }
 
     fun disarmPlayDoorTrap() {

@@ -251,6 +251,16 @@ private fun ContentDefEditor(d: ContentDef, onChange: (ContentDef) -> Unit, onDe
                 }
                 LabeledStepper("Strength", d.strength, 1..10) { onChange(d.copy(strength = it)) }
                 LabeledStepper("In box", d.count, 0..99) { onChange(d.copy(count = it)) }
+                if (d.kind == ContentKind.TRAP) {
+                    OutlinedTextField(
+                        value = d.effect,
+                        onValueChange = { onChange(d.copy(effect = it)) },
+                        label = { Text("What happens when someone steps on it") },
+                        placeholder = { Text("Shown in play mode when the trap is sprung") },
+                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    )
+                }
             }
             IconButton(onClick = onDelete) { Icon(Icons.Default.Delete, "Delete") }
         }

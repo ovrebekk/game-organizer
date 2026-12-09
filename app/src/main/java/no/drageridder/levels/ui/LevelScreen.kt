@@ -157,6 +157,7 @@ fun LevelScreen(vm: AppViewModel, snackbar: SnackbarHostState, bottomBar: @Compo
                             openDoors = vm.playOpenDoors(),
                             selectedDoor = vm.playDoor?.let { i -> ex?.let { vm.playDoorView(level, it, i) } },
                             searchCell = vm.playSearchCell,
+                            partyCell = ex?.party,
                             onTapPoint = vm::playTap,
                         )
                     } else {
@@ -388,7 +389,8 @@ private fun PlayPanel(vm: AppViewModel, level: Level) {
                 }
                 else -> Text(
                     "Tap a door to mark it opened or closed. Tap a square to see what is there, " +
-                        "and to search the 3×3 area around it for hidden doors and traps.",
+                        "to move the party there, or to search the 3×3 area around it for hidden doors and traps. " +
+                        "The blue flag shows where the party is. Hidden pits and other traps on the way are sprung.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -425,12 +427,18 @@ private fun TileDescription(vm: AppViewModel, level: Level, ex: Exploration, cel
             Spacer(Modifier.width(8.dp))
             Text(
                 "This square: ${def?.name ?: here.defId}" +
-                    (def?.let { " (${kindName(it.kind)}, strength ${it.strength})" } ?: ""),
+                    (def?.let { " (${kindName(it.kind)}, strength ${it.strength})" } ?: "") +
+                    if (here.id in ex.sprungTraps) ", sprung" else "",
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
     } else {
         Text("This square: empty, as far as anyone can see.", style = MaterialTheme.typography.bodyMedium)
+    }
+    if (ex.party == cell) {
+        Text("The party is here.", style = MaterialTheme.typography.bodySmall, color = MapColors.party)
+    } else {
+        OutlinedButton(onClick = vm::movePartyHere, modifier = Modifier.padding(top = 2.dp)) { Text("Move party here") }
     }
     val others = visible.filter { it !== here }
     if (others.isNotEmpty()) {

@@ -56,6 +56,7 @@ object MapColors {
     val doorTrap = Color(0xFFE53935)
     val selected = Color(0xFF4FC3F7)
     val searchArea = Color(0x554FC3F7)
+    val party = Color(0xFF1565C0)
     val enemy = Color(0xFFC62828)
     val reward = Color(0xFFF9A825)
     val trap = Color(0xFF6A1B9A)
@@ -91,6 +92,8 @@ fun MapCanvas(
     searchCell: Pair<Int, Int>? = null,
     /** The view always fits at least this many squares across and down, so a single small room isn't huge. */
     minCells: Int = 0,
+    /** Play mode: the square the party is on. */
+    partyCell: Pair<Int, Int>? = null,
     /** If set, taps are reported as fractional grid coordinates here instead of to [onTapCell]. */
     onTapPoint: ((Float, Float) -> Unit)? = null,
 ) {
@@ -154,7 +157,7 @@ fun MapCanvas(
         ) {
             drawRect(MapColors.background)
             drawLevel(level, defs, selectedCardId, selectedContentId, measurer, cell, ox, oy, b[0], b[1],
-                b, openDoors, selectedDoor, searchCell)
+                b, openDoors, selectedDoor, searchCell, partyCell)
         }
     }
 }
@@ -174,6 +177,7 @@ private fun DrawScope.drawLevel(
     openDoors: Set<Door>,
     selectedDoor: Door?,
     searchCell: Pair<Int, Int>?,
+    partyCell: Pair<Int, Int>?,
 ) {
     fun sx(gx: Int) = ox + (gx - minX) * cell
     fun sy(gy: Int) = oy + (gy - minY) * cell
@@ -268,6 +272,21 @@ private fun DrawScope.drawLevel(
             TextStyle(color = Color.White, fontSize = (fontPx / density).sp, fontWeight = FontWeight.Bold),
         )
         drawText(layout, topLeft = Offset(center.x - layout.size.width / 2f, center.y - layout.size.height / 2f))
+    }
+
+    // Play mode: the party, as a blue flag in the top-right corner of its square.
+    if (partyCell != null) {
+        val (px, py) = partyCell
+        val pole = Offset(sx(px) + cell * 0.72f, sy(py) + cell * 0.12f)
+        val poleEnd = Offset(pole.x, pole.y + cell * 0.36f)
+        drawLine(MapColors.party, pole, poleEnd, strokeWidth = (cell * 0.04f).coerceAtLeast(1.5f))
+        val flag = Path().apply {
+            moveTo(pole.x, pole.y)
+            lineTo(pole.x + cell * 0.2f, pole.y + cell * 0.08f)
+            lineTo(pole.x, pole.y + cell * 0.16f)
+            close()
+        }
+        drawPath(flag, MapColors.party)
     }
 }
 

@@ -78,11 +78,11 @@ object Json {
     // ---- content defs
     fun contentDef(d: ContentDef) = JSONObject()
         .put("id", d.id).put("name", d.name).put("kind", d.kind.name)
-        .put("strength", d.strength).put("count", d.count)
+        .put("strength", d.strength).put("count", d.count).put("effect", d.effect)
 
     fun contentDef(o: JSONObject) = ContentDef(
         o.getString("id"), o.getString("name"), enumOr(o.optString("kind"), ContentKind.ENEMY),
-        o.getInt("strength"), o.getInt("count"),
+        o.getInt("strength"), o.getInt("count"), o.optString("effect", ""),
     )
 
     // ---- settings

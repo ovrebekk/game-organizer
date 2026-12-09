@@ -81,6 +81,8 @@ data class ContentDef(
     val kind: ContentKind,
     val strength: Int,
     val count: Int,
+    /** For traps: what happens to whoever sets it off, shown in play mode. Blank = a generic message. */
+    val effect: String = "",
 )
 
 /** A piece of content placed on a specific cell of the level. */
