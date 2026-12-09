@@ -18,8 +18,11 @@ data class GenerationResult(val level: Level, val warnings: List<String>)
  *
  * - Only cards that exist in the inventory are used, and never more copies than the box holds.
  * - Each new card is attached through a door to an existing card, without overlapping anything.
+ * - Cards keep one empty square to every card they have no door to, so borders are easy to see on
+ *   the table. Only when the level can't reach its size that way may cards touch.
  * - Hallway cards only get doors on their short ends.
- * - Optional extra doors turn the tree into a graph with loops.
+ * - Optional extra doors turn the tree into a graph with loops. With cards kept apart,
+ *   a loop is usually closed by placing a card in a gap, with a door on each side.
  * - Exits are chosen among the cards furthest (in doors) from the entrance, spread apart.
  * - Finally [DoorPlacer] makes some doors hidden, locked or trapped.
  */
@@ -37,6 +40,8 @@ class LevelGenerator(
     private val remaining = cardTypes.filter { it.count > 0 && it.width > 0 && it.height > 0 }
         .associate { it.id to it.count }.toMutableMap()
     private val typeById = cardTypes.associateBy { it.id }
+    /** Extra connections made so far, i.e. doors beyond those of the tree. */
+    private var loopsMade = 0
 
     fun generate(name: String = "Level", contentDefs: List<ContentDef> = emptyList()): GenerationResult {
         val available = remaining.values.sum()
@@ -51,11 +56,21 @@ class LevelGenerator(
         }
 
         placeEntrance()
+        // Leave a few cards for the extra connections: with cards kept apart, a loop is
+        // usually closed by placing a card in a gap. Whatever is left over is grown afterwards.
+        val loopCards = settings.extraConnections.coerceIn(0, (target - 1) / 3)
+        grow(target - loopCards)
+        addLoops(target)
         grow(target)
+        // Only if the cards don't fit with gaps, let them touch to reach the target.
+        grow(target, allowTouching = true)
         if (cards.size < target) {
             warnings += "Could only fit ${cards.size} of $target cards with the available shapes."
         }
-        addLoops(settings.extraConnections)
+        val wantedLoops = settings.extraConnections.coerceAtLeast(0)
+        if (loopsMade < wantedLoops) {
+            warnings += "Added $loopsMade of $wantedLoops extra connections (no more suitable walls)."
+        }
         assignExits(settings.exitCount)
 
         var level = Level(name, seed, cards.toList(), doors.toList(), emptyList())
@@ -135,17 +150,17 @@ class LevelGenerator(
         }
     }
 
-    private fun grow(target: Int) {
+    private fun grow(target: Int, allowTouching: Boolean = false) {
         var attempts = 0
         val maxAttempts = target * 80
         while (cards.size < target && attempts < maxAttempts && remaining.values.any { it > 0 }) {
             attempts++
             val parent = pickParent() ?: break
-            tryAttach(parent)
+            tryAttach(parent, allowTouching)
         }
     }
 
-    private fun tryAttach(parent: PlacedCard): Boolean {
+    private fun tryAttach(parent: PlacedCard, allowTouching: Boolean): Boolean {
         val dir = allowedSides(parent).random(rnd)
         val (px, py) = sideCells(parent, dir).random(rnd)
         val nx = px + dir.dx
@@ -163,7 +178,37 @@ class LevelGenerator(
         } ?: return false
         val type = typeById.getValue(typeId)
 
-        val orientations = if (type.width == type.height) listOf(false) else listOf(false, true).shuffled(rnd)
+        val options = attachOptions(parent, dir, px, py, type, wantLoop = loopsMade < settings.extraConnections)
+        if (options.isEmpty()) return false
+        // Keep a gap of one empty square to every card except the one we attach to, so the
+        // borders between pieces are easy to see on the table. A card may only touch a second
+        // card when a door joins them too (that makes a loop), or when [allowTouching] says the
+        // level can't reach its size otherwise.
+        val clear = options.filter { !it.touches }
+        val loops = options.filter { it.loopDoor != null }
+        val pick = when {
+            loops.isNotEmpty() -> loops.random(rnd)
+            clear.isNotEmpty() -> clear.random(rnd)
+            allowTouching -> options.random(rnd)
+            else -> return false
+        }
+        val c = pick.card
+        val child = place(type, c.x, c.y, c.rotated)
+        doors += Door(parent.id, child.id, px, py, dir)
+        pick.loopDoor?.let { doors += it; loopsMade++ }
+        return true
+    }
+
+    /**
+     * Every free spot for a card of [type] joined to [parent] by a door on side [dir] of cell (px, py).
+     * With [wantLoop], a spot touching exactly one other card also gets a door to it when possible.
+     */
+    private fun attachOptions(parent: PlacedCard, dir: Dir, px: Int, py: Int, type: CardType, wantLoop: Boolean): List<Option> {
+        val nx = px + dir.dx
+        val ny = py + dir.dy
+        val options = mutableListOf<Option>()
+        val dist by lazy { distancesFrom(parent.id) }
+        val orientations = if (type.width == type.height) listOf(false) else listOf(false, true)
         for (rotated in orientations) {
             val w = if (rotated) type.height else type.width
             val h = if (rotated) type.width else type.height
@@ -177,15 +222,53 @@ class LevelGenerator(
                 Dir.W -> (ny - h + 1..ny).map { nx - w + 1 to it }
                 Dir.N -> (nx - w + 1..nx).map { it to ny - h + 1 }
                 Dir.S -> (nx - w + 1..nx).map { it to ny }
-            }.shuffled(rnd)
+            }
             for ((x, y) in positions) {
                 if (!isFree(x, y, w, h)) continue
-                val child = place(type, x, y, rotated)
-                doors += Door(parent.id, child.id, px, py, dir)
-                return true
+                val touched = touchedCards(x, y, w, h, parent.id)
+                val candidate = PlacedCard(cards.size, type.id, x, y, w, h, rotated, type.kind)
+                val loop = if (wantLoop && touched.size == 1) loopDoor(candidate, cards[touched.single()], dist) else null
+                options += Option(candidate, touched.isNotEmpty(), loop)
             }
         }
-        return false
+        return options
+    }
+
+    /** A spot for a new card. [loopDoor] is set when it touches one other card and can get a door to it. */
+    private class Option(val card: PlacedCard, val touches: Boolean, val loopDoor: Door?)
+
+    /**
+     * Cards other than [exceptId] that the rectangle would touch, along a side or at a corner,
+     * i.e. with no empty square between them.
+     */
+    private fun touchedCards(x: Int, y: Int, w: Int, h: Int, exceptId: Int): Set<Int> {
+        val result = HashSet<Int>()
+        for (cy in y - 1..y + h) for (cx in x - 1..x + w) {
+            if (cx in x until x + w && cy in y until y + h) continue
+            val id = occupied[key(cx, cy)] ?: continue
+            if (id != exceptId) result += id
+        }
+        return result
+    }
+
+    /**
+     * A door from the (not yet placed) card [c] to [other], when they share a wall where a door
+     * is allowed and the loop it closes is long enough to be interesting. Otherwise null.
+     * [distFromParent] are door distances from the card that c will be attached to.
+     */
+    private fun loopDoor(c: PlacedCard, other: PlacedCard, distFromParent: Map<Int, Int>): Door? {
+        if (doorCount(other.id) >= maxDoors(other)) return null
+        // c will hang off its parent, so the loop is parent -> ... -> other -> c -> parent.
+        val d = distFromParent[other.id] ?: return null
+        if (d < 2) return null
+        val spots = mutableListOf<Door>()
+        for (dir in allowedSides(c)) {
+            if (dir.opposite !in allowedSides(other)) continue
+            for ((cx, cy) in sideCells(c, dir)) {
+                if (other.contains(cx + dir.dx, cy + dir.dy)) spots += Door(c.id, other.id, cx, cy, dir)
+            }
+        }
+        return if (spots.isEmpty()) null else spots.random(rnd)
     }
 
     // ----------------------------------------------------------------- loops
@@ -202,10 +285,9 @@ class LevelGenerator(
         return dist
     }
 
-    private fun addLoops(count: Int) {
-        if (count <= 0) return
-        var added = 0
-        repeat(count) {
+    /** Adds doors (and, if needed, cards up to [maxCards]) until the wanted extra connections exist. */
+    private fun addLoops(maxCards: Int) {
+        repeat(settings.extraConnections - loopsMade) {
             val candidates = mutableListOf<Pair<Door, Int>>()
             for (a in cards) {
                 if (doorCount(a.id) >= maxDoors(a)) continue
@@ -221,15 +303,50 @@ class LevelGenerator(
                     if (d >= 2) candidates += Door(a.id, b.id, cx, cy, dir) to d
                 }
             }
-            if (candidates.isEmpty()) return@repeat
+            if (candidates.isEmpty()) {
+                // Cards are kept apart, so there are few shared walls: bridge a gap with a corridor.
+                if (cards.size < maxCards && addBridge()) loopsMade++
+                return@repeat
+            }
             // Short loops (triangles) only when nothing longer exists.
             if (candidates.any { it.second >= 3 }) candidates.removeAll { it.second < 3 }
             // Prefer long loops, but keep some randomness.
             val best = weightedPick(candidates) { (it.second * it.second).toDouble() }!!
             doors += best.first
-            added++
+            loopsMade++
         }
-        if (added < count) warnings += "Added $added of $count extra connections (no more suitable walls)."
+    }
+
+    private class Bridge(val parent: PlacedCard, val door: Door, val option: Option, val dist: Int)
+
+    /**
+     * Closes a loop by placing a new card in the gap between two cards that are not yet close
+     * in the door graph, with a door to each. It touches no other card.
+     */
+    private fun addBridge(): Boolean {
+        val types = remaining.filter { it.value > 0 }.keys.map { typeById.getValue(it) }
+        if (types.isEmpty()) return false
+        val candidates = mutableListOf<Bridge>()
+        for (a in cards) {
+            if (doorCount(a.id) >= maxDoors(a)) continue
+            val dist by lazy { distancesFrom(a.id) }
+            for (dir in allowedSides(a)) for ((cx, cy) in sideCells(a, dir)) {
+                if (occupied.containsKey(key(cx + dir.dx, cy + dir.dy))) continue
+                for (type in types) for (o in attachOptions(a, dir, cx, cy, type, wantLoop = true)) {
+                    val loop = o.loopDoor ?: continue
+                    val d = dist[loop.b] ?: continue
+                    candidates += Bridge(a, Door(a.id, o.card.id, cx, cy, dir), o, d)
+                }
+            }
+        }
+        if (candidates.isEmpty()) return false
+        if (candidates.any { it.dist >= 3 }) candidates.removeAll { it.dist < 3 }
+        val best = weightedPick(candidates) { (it.dist * it.dist).toDouble() }!!
+        val c = best.option.card
+        place(typeById.getValue(c.typeId), c.x, c.y, c.rotated)
+        doors += best.door
+        doors += best.option.loopDoor!!
+        return true
     }
 
     // ----------------------------------------------------------------- exits

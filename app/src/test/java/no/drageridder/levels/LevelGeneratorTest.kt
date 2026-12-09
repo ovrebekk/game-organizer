@@ -164,4 +164,58 @@ class LevelGeneratorTest {
         assertTrue(after.doors.first().trapped)
         assertEquals(level.doors.drop(1), after.doors.drop(1))
     }
+
+    // ------------------------------------------------------------ spacing
+
+    /** Pairs of cards with no empty square between them (side or corner) and no door joining them. */
+    private fun touchingWithoutDoor(level: Level): List<Pair<Int, Int>> {
+        val owner = HashMap<Pair<Int, Int>, Int>()
+        for (c in level.cards) for (cell in c.cells()) owner[cell] = c.id
+        val joined = level.doors.map { minOf(it.a, it.b) to maxOf(it.a, it.b) }.toSet()
+        val result = HashSet<Pair<Int, Int>>()
+        for (c in level.cards) for (y in c.y - 1..c.y + c.h) for (x in c.x - 1..c.x + c.w) {
+            val o = owner[x to y] ?: continue
+            if (o == c.id) continue
+            val pair = minOf(o, c.id) to maxOf(o, c.id)
+            if (pair !in joined) result += pair
+        }
+        return result.sortedWith(compareBy({ it.first }, { it.second }))
+    }
+
+    @Test
+    fun cardsWithoutADoorKeepAGap() {
+        for (seed in 1L..500L) {
+            val s = GeneratorSettings(
+                targetCards = (seed % 25 + 1).toInt(), exitCount = (seed % 3 + 1).toInt(),
+                extraConnections = (seed % 4).toInt(), branching = ((seed * 7) % 101).toInt(), seed = seed,
+            )
+            val level = LevelGenerator(Defaults.cardTypes, s).generate("t").level
+            assertEquals("seed $seed", emptyList<Pair<Int, Int>>(), touchingWithoutDoor(level))
+        }
+    }
+
+    @Test
+    fun extraConnectionsStillMakeLoops() {
+        var withLoop = 0
+        for (seed in 1L..100L) {
+            val s = GeneratorSettings(targetCards = 15, extraConnections = 2, seed = seed)
+            val level = LevelGenerator(Defaults.cardTypes, s).generate("t").level
+            assertEquals(15, level.cards.size)
+            if (level.doors.size > level.cards.size - 1) withLoop++
+        }
+        assertTrue("only $withLoop of 100 levels have a loop", withLoop >= 40)
+    }
+
+    @Test
+    fun bigPiecesKeepGapsAndReachTheirSize() {
+        // Only big halls and long corridors.
+        val types = listOf(CardType("big", "Hall 3x3", 3, 3, 12), CardType("c", "Corridor 1x4", 1, 4, 12, CardKind.HALLWAY))
+        for (seed in 1L..50L) {
+            val s = GeneratorSettings(targetCards = 24, extraConnections = 3, seed = seed)
+            val r = LevelGenerator(types, s).generate("t", Defaults.contentDefs)
+            assertEquals("seed $seed", 24, r.level.cards.size)
+            assertEquals("seed $seed", emptyList<String>(), problems(r.level, types, Defaults.contentDefs))
+            assertEquals("seed $seed", emptyList<Pair<Int, Int>>(), touchingWithoutDoor(r.level))
+        }
+    }
 }
