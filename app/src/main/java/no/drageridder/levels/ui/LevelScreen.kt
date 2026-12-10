@@ -384,8 +384,8 @@ private fun PlayPanel(vm: AppViewModel, level: Level) {
 /**
  * A player's card, laid out like a trading card: name on top, picture, action point tokens down the
  * left side, hit point tokens down the right, and a text box with stats at the bottom.
- * Tap the card to pick the player. Tap a hit point token to set their hit points to it
- * (tap the last full one again to take one off).
+ * Tokens are used up from the top down. Tap the card to pick the player. Tap a hit point token to set
+ * their hit points so it is the top full one (tap the top full one again to take one off).
  */
 @Composable
 private fun PlayerCard(p: Player, active: Boolean, onSelect: () -> Unit, onSetHp: (Int) -> Unit) {
@@ -443,7 +443,9 @@ private fun PlayerCard(p: Player, active: Boolean, onSelect: () -> Unit, onSetHp
             }
             TokenColumn(
                 total = p.maxHp, filled = p.hp, color = MapColors.enemy, label = "HP",
-                onTap = { i -> onSetHp(if (p.hp == i + 1) i else i + 1) },
+                // Token i (from the top) is full when hp >= maxHp - i. Tapping it sets hp so it is the top full one;
+                // tapping the top full one again empties it.
+                onTap = { i -> onSetHp(if (p.hp == p.maxHp - i) p.maxHp - i - 1 else p.maxHp - i) },
             )
         }
         // Stats text box.
@@ -459,7 +461,7 @@ private fun PlayerCard(p: Player, active: Boolean, onSelect: () -> Unit, onSetHp
     }
 }
 
-/** A column of round tokens, full for [filled] and hollow for the rest, top to bottom. */
+/** A column of round tokens: the bottom [filled] are full, the ones above are used up (hollow), so they go down from the top. */
 @Composable
 private fun TokenColumn(total: Int, filled: Int, color: androidx.compose.ui.graphics.Color, label: String, onTap: ((Int) -> Unit)? = null) {
     // Shrink the tokens when there are many, so the column still fits beside the picture.
@@ -471,7 +473,7 @@ private fun TokenColumn(total: Int, filled: Int, color: androidx.compose.ui.grap
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(label, color = androidx.compose.ui.graphics.Color.White, style = MaterialTheme.typography.labelSmall)
         for (i in 0 until total) {
-            val full = i < filled
+            val full = i >= total - filled
             var m = Modifier.size(size)
             if (onTap != null) m = m.clickable { onTap(i) }
             Box(
